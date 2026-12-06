@@ -113,8 +113,10 @@ docker run --rm -v exword_linux_src:/build exword-arm-builder bash -c \
   "curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz | tar -xJ -C /build"
 
 # 3. ZIMAGE と EXWORD.DTB をビルド（2回目以降は約 10 秒）
+#    オプション: -e EXWORD_STOCK_HSRUN=1 (678.86MHz) / -e EXWORD_STOCK_HSRUN=720 (720MHz)
 mkdir -p linux_out
 docker run --rm \
+  -e EXWORD_STOCK_HSRUN=720 \
   -v exword_linux_src:/build \
   -v "$PWD/kernel:/src_in:ro" \
   -v "$PWD/linux_out:/out" \
@@ -162,6 +164,13 @@ EOF
 
 apk add mpg123
 mpg123 song.mp3
+```
+
+### CPU 周波数変更（`EXWORD_STOCK_HSRUN=720` 付き DTB の場合）
+```sh
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies
+echo 720000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_setspeed
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq
 ```
 
 ### バッテリー・USB 電源状態の確認
