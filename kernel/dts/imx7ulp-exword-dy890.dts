@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Device Tree for CASIO EX-word DY890 (NXP i.MX 7ULP)
+ * - 128 MiB RAM (0x60000000..0x67FFFFFF)
+ * - GIC-400 + TPM5 timer
+ * - FlexBus MIPI-DBI LCD framebuffer (casio,exword-flexbus-lcd -> /dev/fb0 + fbcon)
+ * - SD card slot (uSDHC0 + PTD6 power regulator)
+ * - USB OTG Gadget in peripheral mode (usbotg1 + usbphy1 -> /dev/ttyGS0 serial shell)
+ * - eMMC (uSDHC1) intentionally disabled to keep stock eMMC untouched
+ */
+/dts-v1/;
+
+#include "imx7ulp.dtsi"
+
+/ {
+	model = "CASIO EX-word DY890 (i.MX7ULP)";
+	compatible = "casio,exword-dy890", "fsl,imx7ulp";
+
+	chosen {
+		bootargs = "console=tty0 console=exword0 clk_ignore_unused loglevel=7 rdinit=/init";
+	};
+
+	memory@60000000 {
+		device_type = "memory";
+		reg = <0x60000000 0x08000000>; /* 128 MiB verified on CS0 */
+	};
+
+	exword_lcd: display@b0000000 {
+		compatible = "casio,exword-flexbus-lcd";
+		reg = <0xb0000000 0x1000>;
+		status = "okay";
+	};
+
+	exword_kbd: keyboard@40220000 {
+		compatible = "casio,exword-mu-kbd";
+		reg = <0x40220000 0x1000>;
+		status = "okay";
+	};
+
+	exword_wifi: wifi@40290000 {
+		compatible = "casio,exword-winc1500";
+		reg = <0x40290000 0x1000>;
+		status = "okay";
+	};
+
+	exword_power: power@410ad000 {
+		compatible = "casio,exword-power";
+		reg = <0x410ad000 0x1000>;
+		status = "okay";
+	};
+
+	exword_audio: audio@41037000 {
+		compatible = "casio,exword-audio";
+		reg = <0x41037000 0x1000>;
+		status = "okay";
+	};
+
+	cpufreq {
+		compatible = "casio,exword-dy890-cpufreq";
+		clocks = <&smc1 IMX7ULP_CLK_ARM>,
+			 <&scg1 IMX7ULP_CLK_CORE>,
+			 <&scg1 IMX7ULP_CLK_SYS_SEL>,
+			 <&scg1 IMX7ULP_CLK_HSRUN_CORE>,
+			 <&scg1 IMX7ULP_CLK_HSRUN_SYS_SEL>,
+			 <&scg1 IMX7ULP_CLK_FIRC>,
+			 <&scg1 IMX7ULP_CLK_SPLL_SEL>,
+			 <&scg1 IMX7ULP_CLK_NIC0_DIV>;
+		clock-names = "arm", "core", "scs_sel", "hsrun_core",
+			      "hsrun_scs_sel", "firc", "spll_sel", "nic0";
+	};
+
+	reg_vsd_3v3: regulator-vsd-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VSD_3V3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_usdhc0_pwr>;
+		gpio = <&gpio_ptd 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+};
+
+&wdog1 {
+	status = "disabled";
+};
+
+&crypto {
+	status = "disabled";
+};
+
+&usbotg1 {
+	dr_mode = "peripheral";
+	srp-disable;
+	hnp-disable;
+	adp-disable;
+	disable-over-current;
+	status = "okay";
+};
+
+&usdhc0 {
+	assigned-clocks = <&pcc2 IMX7ULP_CLK_USDHC0>;
+	assigned-clock-parents = <&scg1 IMX7ULP_CLK_APLL_PFD1>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_usdhc0>;
+	vmmc-supply = <&reg_vsd_3v3>;
+	broken-cd;
+	no-1-8-v;
+	status = "okay";
+};
+
+&iomuxc1 {
+	pinctrl_usdhc0: usdhc0grp {
+		fsl,pins = <
+			IMX7ULP_PAD_PTD1__SDHC0_CMD	0x43
+			IMX7ULP_PAD_PTD2__SDHC0_CLK	0x40
+			IMX7ULP_PAD_PTD7__SDHC0_D3	0x43
+			IMX7ULP_PAD_PTD8__SDHC0_D2	0x43
+			IMX7ULP_PAD_PTD9__SDHC0_D1	0x43
+			IMX7ULP_PAD_PTD10__SDHC0_D0	0x43
+		>;
+	};
+
+	pinctrl_usdhc0_pwr: usdhc0pwrgrp {
+		fsl,pins = <
+			IMX7ULP_PAD_PTD6__PTD6		0x3
+		>;
+	};
+};

@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * exword_power.c - Battery voltage/capacity & USB VBUS power_supply driver
+ * for CASIO EX-word DY890 (NXP i.MX 7ULP).
+ *
+ * Verified hardware map from stock DY890 A7 + M4 firmware:
+ *   - Battery ADC: LPADC1 @ 0x410AD000, channel 13 (PTB12, IOMUXC0 +0xB0 = 0)
+ *                  PCC1_ADC1 @ 0x410B20B4 = 0x41000000 (CGC | PCS=1 SOSC 24MHz)
+ *                  CFG=0x80000010, TCTRL0=0x01000000, CMDL1=0x0000200D,
+ *                  CMDH1=0x00020200 (3 samples), drop min + avg top 2 + >>2
+ *                  -> exact Casio 10-bit ADC value (0..1023, VREF=3.3V).
+ *   - USB VBUS:    RGPIO0 PTB19 @ 0x4100F050 bit 19 (1 = USB powered, 0 = battery).
+ *   - Battery:     2x AA cells (Alkaline or Ni-MH/Eneloop; NOT rechargeable via USB).
+ *                  Remove-battery threshold: raw_adc10 < 286 (0x11e, ~0.92V).
+ *                  Casio cutoff/low/good thresholds (0x60163504):
+ *                    Alkaline: 598 / 640 / 726
+ *                    Ni-MH:    598 / 655 / 703
+ *
+ * Exposes standard Linux power_supply sysfs nodes:
+ *   /sys/class/power_supply/exword-usb/      (type=USB, online=0|1)
+ *   /sys/class/power_supply/exword-battery/  (type=Battery, present, status,
+ *                                             voltage_now, capacity, capacity_level,
+ *                                             technology, raw_adc, battery_type)
+ */
+#include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/power_supply.h>
+#include <linux/string.h>
+#include <linux/workqueue.h>
+
+/* Hardware physical addresses */
+#define RGPIO0_PA        0x4100F000UL /* PTB @ +0x40, PDIR @ +0x50, PTB19 = bit 19 */
+#define IOMUXC0_PA       0x4103D000UL /* PTB12 @ +0xB0 */
+#define LPADC1_PA        0x410AD000UL
+#define PCC1_PA          0x410B2000UL /* PCC1_ADC1 @ +0xB4 */
+
+#define PTB_PDIR_OFF     0x50u
+#define PTB12_MUX_OFF    0xB0u
+#define PCC1_ADC1_OFF    0xB4u
+
+/* LPADC1 registers (offset from 0x410AD000) */
+#define LPADC_CTRL       0x010u
+#define LPADC_STAT       0x014u
+#define LPADC_IE         0x018u
+#define LPADC_DE         0x01Cu
+#define LPADC_CFG        0x024u
+#define LPADC_FCTRL      0x030u
+#define LPADC_SWTRIG     0x034u
+#define LPADC_TCTRL0     0x0C0u
+#define LPADC_CMDL1      0x100u
+#define LPADC_CMDH1      0x104u
+#define LPADC_RESFIFO    0x300u
+
+/* Calibration & thresholds (verified against stock 0x60163504 & 0x6005d788) */
+#define LPADC_VREF_UV        3300000u  /* 3.300 V reference */
+#define BATT_PRESENT_ADC10   286u      /* 0x11e (~0.92V): below = no batteries */
+#define POLL_INTERVAL_MS     2000u
+#define CACHE_MAX_AGE_MS     500u
+
+enum exword_batt_chem {
+	CHEM_ALKALINE = 0,
+	CHEM_NIMH     = 1,
+};
+
+struct adc_pct_point {
+	u16 adc10;
+	u8 pct;
+};
+
+/* Piecewise-linear discharge curves anchored to stock Casio 0x60163504 thresholds */
+static const struct adc_pct_point curve_alkaline[] = {
+	{ 598,   0 }, /* ~1.93V (0.96V/cell) Casio cutoff */
+	{ 640,  15 }, /* ~2.06V (1.03V/cell) Casio Level 1 */
+	{ 726,  45 }, /* ~2.34V (1.17V/cell) Casio Level 2 */
+	{ 820,  75 }, /* ~2.64V (1.32V/cell) */
+	{ 930, 100 }, /* ~3.00V (1.50V/cell) fresh 2x AA alkaline */
+};
+
+static const struct adc_pct_point curve_nimh[] = {
+	{ 598,   0 }, /* ~1.93V (0.96V/cell) Casio cutoff */
+	{ 655,  15 }, /* ~2.11V (1.06V/cell) Casio Eneloop Level 1 */
+	{ 703,  35 }, /* ~2.27V (1.13V/cell) Casio Eneloop Level 2 */
+	{ 755,  70 }, /* ~2.43V (1.22V/cell) Ni-MH plateau */
+	{ 820, 100 }, /* ~2.64V (1.32V/cell) freshly charged 2x AA Ni-MH */
+};
+
+struct exword_power {
+	struct device *dev;
+	void __iomem *rgpio0;
+	void __iomem *iomuxc0;
+	void __iomem *lpadc1;
+	void __iomem *pcc1;
+
+	struct power_supply *psy_batt;
+	struct power_supply *psy_usb;
+	struct delayed_work poll_work;
+	struct mutex lock;
+
+	enum exword_batt_chem chem;
+	unsigned long last_sample;
+	bool valid;
+	bool usb_online;
+	bool batt_present;
+	u16 raw_adc12;
+	u16 raw_adc10;
+	int voltage_uv;
+	int capacity;
+};
+
+static int interpolate_capacity(u16 adc10, const struct adc_pct_point *pts, size_t n)
+{
+	size_t i;
+
+	if (adc10 <= pts[0].adc10)
+		return pts[0].pct;
+	if (adc10 >= pts[n - 1].adc10)
+		return pts[n - 1].pct;
+
+	for (i = 1; i < n; i++) {
+		if (adc10 <= pts[i].adc10) {
+			u32 dx = pts[i].adc10 - pts[i - 1].adc10;
+			u32 dy = pts[i].pct - pts[i - 1].pct;
+			u32 off = adc10 - pts[i - 1].adc10;
+			return pts[i - 1].pct + (int)((off * dy + dx / 2u) / dx);
+		}
+	}
+	return 100;
+}
+
+static bool exword_read_usb_online(struct exword_power *ep)
+{
+	return !!(readl_relaxed(ep->rgpio0 + PTB_PDIR_OFF) & BIT(19));
+}
+
+/*
+ * Direct LPADC1 channel 13 (PTB12) 3-sample burst read matching M4 0x1ffd8e70..0x1ffd9330.
+ * Returns 0 on success and populates *adc12_out (0..4095) and *adc10_out (0..1023).
+ */
+static int exword_read_lpadc1(struct exword_power *ep, u16 *adc12_out, u16 *adc10_out)
+{
+	void __iomem *adc = ep->lpadc1;
+	u16 s[3] = { 0, 0, 0 };
+	int tries, got = 0;
+	u16 a, b, avg12;
+
+	/* Ensure PCC1_ADC1 is clocked (0x41000000 = CGC | PCS=1 SOSC 24MHz) */
+	if (!(readl_relaxed(ep->pcc1 + PCC1_ADC1_OFF) & BIT(30))) {
+		writel_relaxed(0x41000000u, ep->pcc1 + PCC1_ADC1_OFF);
+		for (tries = 1000; tries > 0; tries--) {
+			if (readl_relaxed(ep->pcc1 + PCC1_ADC1_OFF) & BIT(30))
+				break;
+			udelay(2);
+		}
+		if (!tries)
+			return -ETIMEDOUT;
+	}
+
+	/* Ensure PTB12 is muxed to ALT0 (analog ADC1_CH13, no pull) */
+	if (readl_relaxed(ep->iomuxc0 + PTB12_MUX_OFF) != 0u)
+		writel_relaxed(0x00000000u, ep->iomuxc0 + PTB12_MUX_OFF);
+
+	/* Wait for any prior conversion to go idle */
+	for (tries = 1000; tries > 0; tries--) {
+		u32 st = readl_relaxed(adc + LPADC_STAT);
+		if (!(st & 0x0F000000u) && !(st & BIT(8)))
+			break;
+		udelay(10);
+	}
+
+	/* Reset FIFO cleanly before enabling */
+	writel_relaxed(0x00000100u, adc + LPADC_CTRL); /* RSTFIFO */
+	writel_relaxed(0x00000001u, adc + LPADC_CTRL); /* ADCEN */
+	writel_relaxed(0x00000000u, adc + LPADC_DE);
+	writel_relaxed(0x00000000u, adc + LPADC_IE);   /* polling, never interrupt M4 */
+	writel_relaxed(0x80000010u, adc + LPADC_CFG);  /* exact M4 PWREN | PWRSEL */
+	writel_relaxed(0x00020000u, adc + LPADC_FCTRL);/* FWMARK=2 -> RDY at 3 samples */
+	writel_relaxed(0x01000000u, adc + LPADC_TCTRL0);/* TCMD=1 */
+	writel_relaxed(0x0000200Du, adc + LPADC_CMDL1);/* ADCH=13, CSCALE=1 (full scale) */
+	writel_relaxed(0x00020200u, adc + LPADC_CMDH1);/* LOOP=2 (3 samples), STS=2 */
+	dsb();
+
+	/* Trigger software conversion */
+	writel_relaxed(0x00000001u, adc + LPADC_SWTRIG);
+	dsb();
+
+	/* Wait for FIFO ready (STAT bit 0 = RDY) */
+	for (tries = 5000; tries > 0; tries--) {
+		if (readl_relaxed(adc + LPADC_STAT) & BIT(0))
+			break;
+		udelay(10);
+	}
+	if (!tries) {
+		writel_relaxed(0x00000002u, adc + LPADC_CTRL);
+		writel_relaxed(0x00000000u, adc + LPADC_CTRL);
+		return -ETIMEDOUT;
+	}
+
+	for (tries = 0; tries < 3; tries++) {
+		u32 r = readl_relaxed(adc + LPADC_RESFIFO);
+		if (r & BIT(31))
+			s[got++] = (u16)((r >> 3) & 0xFFFu);
+	}
+
+	/* Power down LPADC1 between reads (matches M4 0x1ffd90b0, keeps PCC1 clocked) */
+	writel_relaxed(0x00000002u, adc + LPADC_CTRL);
+	writel_relaxed(0x00000000u, adc + LPADC_CTRL);
+	udelay(50);
+	writel_relaxed(0x00000100u, adc + LPADC_CTRL);
+
+	if (got < 3)
+		return -EIO;
+
+	/* Drop minimum of the 3 samples and average the top 2 (exact M4 0x1ffd92a0..0x1ffd9330) */
+	if (s[0] <= s[1] && s[0] <= s[2]) {
+		a = s[1];
+		b = s[2];
+	} else if (s[1] <= s[0] && s[1] <= s[2]) {
+		a = s[0];
+		b = s[2];
+	} else {
+		a = s[0];
+		b = s[1];
+	}
+
+	avg12 = (a + b) >> 1;
+	*adc12_out = avg12;
+	*adc10_out = avg12 >> 2;
+	return 0;
+}
+
+static int exword_power_sample_locked(struct exword_power *ep, bool force)
+{
+	u16 adc12 = 0, adc10 = 0;
+	bool usb;
+	int ret;
+
+	if (!force && ep->valid &&
+	    time_before(jiffies, ep->last_sample + msecs_to_jiffies(CACHE_MAX_AGE_MS)))
+		return 0;
+
+	usb = exword_read_usb_online(ep);
+	ret = exword_read_lpadc1(ep, &adc12, &adc10);
+	if (ret)
+		return ret;
+
+	ep->usb_online = usb;
+	ep->raw_adc12 = adc12;
+	ep->raw_adc10 = adc10;
+	ep->voltage_uv = (int)(((u64)adc12 * LPADC_VREF_UV) >> 12);
+	ep->batt_present = (adc10 >= BATT_PRESENT_ADC10);
+
+	if (!ep->batt_present) {
+		ep->capacity = 0;
+	} else if (ep->chem == CHEM_NIMH) {
+		ep->capacity = interpolate_capacity(adc10, curve_nimh, ARRAY_SIZE(curve_nimh));
+	} else {
+		ep->capacity = interpolate_capacity(adc10, curve_alkaline, ARRAY_SIZE(curve_alkaline));
+	}
+
+	ep->last_sample = jiffies;
+	ep->valid = true;
+	return 0;
+}
+
+static void exword_power_poll_work(struct work_struct *work)
+{
+	struct exword_power *ep = container_of(work, struct exword_power, poll_work.work);
+	bool prev_usb, prev_present;
+	int prev_cap;
+	bool changed_usb = false, changed_batt = false;
+
+	mutex_lock(&ep->lock);
+	prev_usb = ep->usb_online;
+	prev_present = ep->batt_present;
+	prev_cap = ep->capacity;
+
+	if (!exword_power_sample_locked(ep, true)) {
+		if (ep->usb_online != prev_usb) {
+			changed_usb = true;
+			changed_batt = true;
+			dev_info(ep->dev, "Power source changed: %s (batt=%dmV, %d%%, present=%d)\n",
+				 ep->usb_online ? "USB" : "Battery",
+				 ep->voltage_uv / 1000, ep->capacity, ep->batt_present);
+		} else if (ep->batt_present != prev_present ||
+			   abs(ep->capacity - prev_cap) >= 2) {
+			changed_batt = true;
+		}
+	}
+	mutex_unlock(&ep->lock);
+
+	if (changed_usb && ep->psy_usb)
+		power_supply_changed(ep->psy_usb);
+	if (changed_batt && ep->psy_batt)
+		power_supply_changed(ep->psy_batt);
+
+	schedule_delayed_work(&ep->poll_work, msecs_to_jiffies(POLL_INTERVAL_MS));
+}
+
+/* ---------------- USB power_supply ---------------- */
+static enum power_supply_property exword_usb_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+};
+
+static int exword_usb_get_prop(struct power_supply *psy,
+			       enum power_supply_property psp,
+			       union power_supply_propval *val)
+{
+	struct exword_power *ep = power_supply_get_drvdata(psy);
+
+	if (psp != POWER_SUPPLY_PROP_ONLINE)
+		return -EINVAL;
+
+	val->intval = exword_read_usb_online(ep) ? 1 : 0;
+	return 0;
+}
+
+static const struct power_supply_desc exword_usb_desc = {
+	.name           = "exword-usb",
+	.type           = POWER_SUPPLY_TYPE_USB,
+	.properties     = exword_usb_props,
+	.num_properties = ARRAY_SIZE(exword_usb_props),
+	.get_property   = exword_usb_get_prop,
+};
+
+/* ---------------- Battery power_supply ---------------- */
+static enum power_supply_property exword_batt_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_HEALTH,
+};
+
+static int exword_batt_get_prop(struct power_supply *psy,
+				enum power_supply_property psp,
+				union power_supply_propval *val)
+{
+	struct exword_power *ep = power_supply_get_drvdata(psy);
+	u16 low_th, good_th;
+	int ret;
+
+	mutex_lock(&ep->lock);
+	ret = exword_power_sample_locked(ep, false);
+	if (ret) {
+		mutex_unlock(&ep->lock);
+		return ret;
+	}
+
+	low_th  = (ep->chem == CHEM_NIMH) ? 655u : 640u;
+	good_th = (ep->chem == CHEM_NIMH) ? 703u : 726u;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_STATUS:
+		if (!ep->batt_present)
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+		else if (ep->usb_online)
+			/* 2x AA cells are not charged by USB; USB carries system load */
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		else
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		break;
+
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = ep->batt_present ? 1 : 0;
+		break;
+
+	case POWER_SUPPLY_PROP_TECHNOLOGY:
+		val->intval = (ep->chem == CHEM_NIMH) ?
+			POWER_SUPPLY_TECHNOLOGY_NiMH : POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
+		break;
+
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = ep->voltage_uv;
+		break;
+
+	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+		val->intval = 1930000; /* 1.93V cutoff (2x AA) */
+		break;
+
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+		val->intval = (ep->chem == CHEM_NIMH) ? 2640000 : 3000000;
+		break;
+
+	case POWER_SUPPLY_PROP_CAPACITY:
+		val->intval = ep->capacity;
+		break;
+
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		if (!ep->batt_present)
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_UNKNOWN;
+		else if (ep->raw_adc10 < 598u)
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+		else if (ep->raw_adc10 < low_th)
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
+		else if (ep->raw_adc10 < good_th)
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
+		else if (ep->capacity >= 95)
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
+		else
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_HIGH;
+		break;
+
+	case POWER_SUPPLY_PROP_HEALTH:
+		if (!ep->batt_present)
+			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
+		else if (ep->raw_adc10 < 598u)
+			val->intval = POWER_SUPPLY_HEALTH_DEAD;
+		else
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
+		break;
+
+	default:
+		mutex_unlock(&ep->lock);
+		return -EINVAL;
+	}
+
+	mutex_unlock(&ep->lock);
+	return 0;
+}
+
+/* Custom sysfs attributes on /sys/class/power_supply/exword-battery/ */
+static ssize_t raw_adc_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct exword_power *ep = power_supply_get_drvdata(psy);
+	u16 a10, a12;
+	int uv;
+	bool usb;
+
+	mutex_lock(&ep->lock);
+	exword_power_sample_locked(ep, true);
+	a10 = ep->raw_adc10;
+	a12 = ep->raw_adc12;
+	uv  = ep->voltage_uv;
+	usb = ep->usb_online;
+	mutex_unlock(&ep->lock);
+
+	return sysfs_emit(buf, "adc10=%u adc12=%u mv=%d usb=%d\n",
+			  a10, a12, uv / 1000, usb ? 1 : 0);
+}
+static DEVICE_ATTR_RO(raw_adc);
+
+static ssize_t battery_type_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct exword_power *ep = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%s\n", (ep->chem == CHEM_NIMH) ? "nimh" : "alkaline");
+}
+
+static ssize_t battery_type_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct exword_power *ep = power_supply_get_drvdata(psy);
+
+	mutex_lock(&ep->lock);
+	if (sysfs_streq(buf, "nimh") || sysfs_streq(buf, "eneloop"))
+		ep->chem = CHEM_NIMH;
+	else if (sysfs_streq(buf, "alkaline") || sysfs_streq(buf, "alk"))
+		ep->chem = CHEM_ALKALINE;
+	else {
+		mutex_unlock(&ep->lock);
+		return -EINVAL;
+	}
+	exword_power_sample_locked(ep, true);
+	mutex_unlock(&ep->lock);
+
+	power_supply_changed(ep->psy_batt);
+	return count;
+}
+static DEVICE_ATTR_RW(battery_type);
+
+static struct attribute *exword_batt_attrs[] = {
+	&dev_attr_raw_adc.attr,
+	&dev_attr_battery_type.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(exword_batt);
+
+static char *exword_usb_supplied_to[] = {
+	"exword-battery",
+};
+
+static const struct power_supply_desc exword_batt_desc = {
+	.name           = "exword-battery",
+	.type           = POWER_SUPPLY_TYPE_BATTERY,
+	.properties     = exword_batt_props,
+	.num_properties = ARRAY_SIZE(exword_batt_props),
+	.get_property   = exword_batt_get_prop,
+};
+
+static int exword_power_probe(struct platform_device *pdev)
+{
+	struct power_supply_config usb_cfg = {};
+	struct power_supply_config batt_cfg = {};
+	struct exword_power *ep;
+	int ret;
+
+	ep = devm_kzalloc(&pdev->dev, sizeof(*ep), GFP_KERNEL);
+	if (!ep)
+		return -ENOMEM;
+
+	ep->dev = &pdev->dev;
+	ep->chem = CHEM_ALKALINE;
+	mutex_init(&ep->lock);
+	INIT_DELAYED_WORK(&ep->poll_work, exword_power_poll_work);
+
+	ep->rgpio0  = devm_ioremap(&pdev->dev, RGPIO0_PA, SZ_4K);
+	ep->iomuxc0 = devm_ioremap(&pdev->dev, IOMUXC0_PA, SZ_4K);
+	ep->lpadc1  = devm_ioremap(&pdev->dev, LPADC1_PA, SZ_4K);
+	ep->pcc1    = devm_ioremap(&pdev->dev, PCC1_PA, SZ_4K);
+	if (!ep->rgpio0 || !ep->iomuxc0 || !ep->lpadc1 || !ep->pcc1)
+		return -ENOMEM;
+
+	mutex_lock(&ep->lock);
+	ret = exword_power_sample_locked(ep, true);
+	mutex_unlock(&ep->lock);
+	if (ret) {
+		dev_err(&pdev->dev, "LPADC1 initial sample failed: %d\n", ret);
+		return ret;
+	}
+
+	usb_cfg.drv_data = ep;
+	usb_cfg.supplied_to = exword_usb_supplied_to;
+	usb_cfg.num_supplicants = ARRAY_SIZE(exword_usb_supplied_to);
+	ep->psy_usb = devm_power_supply_register(&pdev->dev, &exword_usb_desc, &usb_cfg);
+	if (IS_ERR(ep->psy_usb))
+		return PTR_ERR(ep->psy_usb);
+
+	batt_cfg.drv_data = ep;
+	batt_cfg.attr_grp = exword_batt_groups;
+	ep->psy_batt = devm_power_supply_register(&pdev->dev, &exword_batt_desc, &batt_cfg);
+	if (IS_ERR(ep->psy_batt))
+		return PTR_ERR(ep->psy_batt);
+
+	platform_set_drvdata(pdev, ep);
+	schedule_delayed_work(&ep->poll_work, msecs_to_jiffies(POLL_INTERVAL_MS));
+
+	dev_info(&pdev->dev,
+		 "EX-word power ready: usb=%d batt_present=%d adc10=%u (%dmV, %d%%)\n",
+		 ep->usb_online ? 1 : 0, ep->batt_present ? 1 : 0,
+		 ep->raw_adc10, ep->voltage_uv / 1000, ep->capacity);
+	return 0;
+}
+
+static void exword_power_remove(struct platform_device *pdev)
+{
+	struct exword_power *ep = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&ep->poll_work);
+}
+
+static const struct of_device_id exword_power_of_match[] = {
+	{ .compatible = "casio,exword-power" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, exword_power_of_match);
+
+static struct platform_driver exword_power_driver = {
+	.probe  = exword_power_probe,
+	.remove = exword_power_remove,
+	.driver = {
+		.name           = "exword-power",
+		.of_match_table = exword_power_of_match,
+	},
+};
+module_platform_driver(exword_power_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("CASIO EX-word DY890 Battery (LPADC1) & USB VBUS Power Supply Driver");

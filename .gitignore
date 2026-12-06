@@ -1,0 +1,33 @@
+# Proprietary firmware dumps, installers, extracted partitions (NEVER commit)
+dataout.img
+*.img
+*.EXE
+*.exe
+sys0file/
+sys_bak/
+unallocated/
+strings_blob.txt
+
+# Generated bootloader / kernel build artifacts & media
+EXUPDATE.bin
+DECFILE.BIN
+ENCFILE.BIN
+*.bin
+*.BIN
+*.o
+*.elf
+*.dtb
+*.mp3
+*.wav
+linux_out/
+
+# Local scratch notes & debug artifacts
+consult_*.txt
+name.txt
+KERNELPANIC.jpg
+
+# OS / Python cruft
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
