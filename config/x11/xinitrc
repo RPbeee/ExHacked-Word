@@ -1,4 +1,5 @@
 #!/bin/sh
+[ -f /usr/local/lib/libglycin_fix.so ] && export LD_PRELOAD=/usr/local/lib/libglycin_fix.so
 [ -f "$HOME/.Xresources" ] && xrdb -merge "$HOME/.Xresources"
 xsetroot -solid "#1e1e2e"
 exec i3

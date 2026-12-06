@@ -69,14 +69,14 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 │   └── pack_exupdate.py           # EXUPDATE.bin パッカ（鍵は手元の dataout.img から抽出）
 ├── kernel/
 │   ├── Dockerfile.builder         # Linux 6.12 ARMv7 クロスビルド用 Docker イメージ定義
-│   ├── make_kernel.sh             # Linux 6.12 + BusyBox initramfs + switch_root 一括ビルド
-│   ├── setup_alpine_sd.sh         # microSD 第2パーティション用 Alpine Linux インストーラ
+│   ├── make_kernel.sh             # Linux 6.12 + BusyBox initramfs 一括ビルド（GUI / CUI 切替対応）
+│   ├── setup_alpine_sd.sh         # microSD 第2パーティション用 Alpine インストーラ（--gui / --cui 対応）
 │   ├── dts/
 │   │   └── imx7ulp-exword-dy890.dts
 │   └── drivers/
 │       ├── exword_lcdcon.c        # 起動直後用 FlexBus LCD テキストコンソール
-│       ├── exword_drm.c           # 864x480 FlexBus DRM/KMS (panel-mipi-dbi + 64x64 カーソル)
-│       ├── exword_fb.c            # レガシー fbdev ドライバ（参照用）
+│       ├── exword_drm.c           # 864x480 FlexBus DRM/KMS (EXWORD_GUI=1 時: panel-mipi-dbi + 64x64 カーソル)
+│       ├── exword_fb.c            # 軽量 fbdev ドライバ (EXWORD_GUI=0 CUI 専用ビルド時)
 │       ├── exword_mukbd.c         # 9x8 GPIO マトリクスキーボードドライバ
 │       ├── exword_touch.c         # ROHM BU21029MUV スタイラス・タッチスクリーン (LPI2C1)
 │       ├── exword_winc1500.c      # ATWINC1510 SPI Wi-Fi (Ethernet Bypass Mode)
@@ -84,7 +84,7 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 │       ├── exword_power.c         # LPADC1 バッテリー監視 + USB VBUS 電源ドライバ
 │       └── exword_audio.c         # SAI0 + eDMA0 + LPI2C3 Codec 0x1A ALSA ドライバ
 ├── config/
-│   └── x11/                       # Xorg (modesetting+Glamor) / i3wm / exword-status 設定一式
+│   └── x11/                       # Xorg (modesetting+Glamor) / i3wm / exword-status / glycin_fix.c 一式
 ├── tools/
 │   ├── disasm.py                  # Capstone ARM32/Thumb-2 逆アセンブラ補助
 │   └── emmc_read.py               # eMMC イメージ (FAT16 / VA 変換) 解析補助
@@ -126,11 +126,14 @@ docker run --rm -v exword_linux_src:/build exword-arm-builder bash -c \
 
 # 3. ZIMAGE と EXWORD.DTB をビルド（2回目以降は約 10 秒）
 #    オプション:
+#      -e EXWORD_GUI=1           : GUI 構成（既定: DRM/KMS + Vivante GPU + タッチ + namespaces + 24 MiB CMA）
+#      -e EXWORD_GUI=0           : CUI 専用軽量構成（exword_fb のみ、DRM/GPU/CMA 無効で空き RAM 最大化）
 #      -e EXWORD_STOCK_HSRUN=1   : 純正 HSRUN 678.86 MHz 有効化
 #      -e EXWORD_STOCK_HSRUN=720 : 実験 720 MHz 有効化
 #      -e EXWORD_BOOT_FREQ=720   : 起動時に自動で指定周波数へ切替（475 / 678 / 720 / max）
 mkdir -p linux_out
 docker run --rm \
+  -e EXWORD_GUI=1 \
   -e EXWORD_STOCK_HSRUN=720 \
   -e EXWORD_BOOT_FREQ=720 \
   -v exword_linux_src:/build \
@@ -143,11 +146,16 @@ docker run --rm \
 
 microSD カードを以下のようにパーティション分割します：
 - **第 1 パーティション (FAT32)**: `EXUPDATE.bin`, `linux_out/ZIMAGE`, `linux_out/EXWORD.DTB` をルートへ配置
-- **第 2 パーティション (ext4, 任意)**: 永続 Alpine Linux ルート FS を入れる場合、Linux PC 上で以下を実行：
+- **第 2 パーティション (ext4, 任意)**: 永続 Alpine Linux ルート FS を入れる場合、Linux PC 上で以下を実行（`--cui` / `--gui` 省略時は対話メニューで選択可能）：
   ```sh
-  sudo bash kernel/setup_alpine_sd.sh /dev/sdX2
+  # GUI 構成（Xorg + Vivante GC600 Glamor + i3wm + スタイラス + GTK3 対策を組み込み）
+  sudo bash kernel/setup_alpine_sd.sh /dev/sdX2 --gui
+
+  # CUI 専用軽量構成（コンソール + Wi-Fi + ALSA のみ）
+  sudo bash kernel/setup_alpine_sd.sh /dev/sdX2 --cui
   ```
-  （第 2 パーティションが無い場合は内蔵 BusyBox initramfs シェルでそのまま起動します。）
+  - `--gui` 実行時、ホスト PC に `qemu-user-static`（`qemu-arm-static`）があれば chroot 内で Xorg / Mesa / i3wm / `libglycin_fix.so` まで事前導入します。無い場合も全設定ファイルと `/usr/local/bin/exword-install-gui` が自動配置されるため、実機起動後に Wi-Fi 接続して `exword-install-gui` を実行するだけで完了します。
+  - 第 2 パーティションが無い場合は内蔵 BusyBox initramfs シェルでそのまま起動します。
 
 ### 4. 実機での起動
 
@@ -198,10 +206,13 @@ echo nimh > /sys/class/power_supply/exword-battery/battery_type
 ```
 
 ### 実験的 GUI（X11 + `i3wm` + Vivante 3D GPU + スタイラス）
+`setup_alpine_sd.sh --gui` で構築した場合、設定ファイルは自動配置済みです（ホスト側 chroot 導入が無かった場合のみ、実機で Wi-Fi 接続後に `exword-install-gui` を 1 回実行してください）。
+
+既存環境へ手動導入する場合：
 1. Alpine Linux 上で必要パッケージを導入：
    ```sh
    apk add xorg-server xinit xf86-input-evdev mesa-dri-gallium mesa-demos \
-           i3wm dmenu xterm xsetroot font-dejavu font-misc-misc
+           i3wm dmenu xterm xsetroot font-dejavu font-misc-misc alsa-utils
    ```
 2. [config/x11/](config/x11/) の設定ファイルを配置：
    - `10-exword.conf` → `/etc/X11/xorg.conf.d/10-exword.conf`
@@ -210,6 +221,10 @@ echo nimh > /sys/class/power_supply/exword-battery/battery_type
    - `Xresources` → `/root/.Xresources`
    - `i3.config` → `/root/.config/i3/config`
    - `exword-status` → `/usr/local/bin/exword-status` (`chmod +x`)
+   - （GTK3 / `deadbeef` 等の `glycin` 128 MiB メモリ上限対策）`glycin_fix.c` をコンパイルして `/usr/local/lib/libglycin_fix.so` へ配置：
+     ```sh
+     gcc -shared -fPIC -O2 config/x11/glycin_fix.c -o /usr/local/lib/libglycin_fix.so -ldl
+     ```
 3. 実機コンソールから起動：
    ```sh
    startx -- vt1

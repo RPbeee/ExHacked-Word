@@ -2,16 +2,75 @@
 # setup_alpine_sd.sh - Install Alpine Linux (armv7) onto SD card partition 2
 # for CASIO EX-word DY890 (Linux 6.12).
 #
-# Usage on Kubuntu (after creating partition 2 on your SD card):
-#   sudo bash setup_alpine_sd.sh /dev/sdX2      # or /dev/mmcblk0p2
+# Usage on Linux PC (after creating partition 2 on your SD card):
+#   sudo bash kernel/setup_alpine_sd.sh /dev/sdX2 [--cui | --gui] [--no-chroot]
+#
+# Options:
+#   --cui          Minimal CUI-only setup (console, Wi-Fi, ALSA)
+#   --gui          Full GUI setup (Xorg + Vivante GC600 Glamor + i3wm + Stylus + GTK3 fix)
+#   --no-chroot    Skip host chroot/qemu-arm pre-install (install GUI packages on EX-word later)
+#   EXWORD_GUI=0|1 Environment variable alternative to --cui / --gui
 #
 # Partition 1 (FAT32: EXUPDATE.bin, ZIMAGE, EXWORD.DTB) is NOT touched.
 set -euo pipefail
 
-PART="${1:-}"
+usage() {
+    echo "Usage: sudo $0 <ext4-partition-device> [--cui | --gui] [--no-chroot]"
+    echo "Example: sudo $0 /dev/sdb2 --gui   (or /dev/mmcblk0p2 --cui)"
+}
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+X11_DIR="$SCRIPT_DIR/../config/x11"
+
+PART=""
+GUI_MODE=""
+SKIP_CHROOT=0
+
+if [ -n "${EXWORD_GUI:-}" ]; then
+    case "$EXWORD_GUI" in
+        1|yes|true|gui|GUI) GUI_MODE=1 ;;
+        0|no|false|cui|CUI) GUI_MODE=0 ;;
+        *)
+            echo "Invalid EXWORD_GUI='$EXWORD_GUI' (expected 0/cui or 1/gui)" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --gui)
+            GUI_MODE=1
+            ;;
+        --cui)
+            GUI_MODE=0
+            ;;
+        --no-chroot)
+            SKIP_CHROOT=1
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+        *)
+            if [ -n "$PART" ]; then
+                echo "Unexpected extra argument: $1" >&2
+                usage >&2
+                exit 1
+            fi
+            PART="$1"
+            ;;
+    esac
+    shift
+done
+
 if [ -z "$PART" ] || [ ! -b "$PART" ]; then
-    echo "Usage: sudo $0 <ext4-partition-device>"
-    echo "Example: sudo $0 /dev/sdb2  (or /dev/mmcblk0p2)"
+    usage
     exit 1
 fi
 
@@ -20,10 +79,42 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-echo "Target partition: $PART"
+if [ -z "$GUI_MODE" ]; then
+    echo "Select installation profile:"
+    echo "  [1] CUI only (lightweight console + Wi-Fi + ALSA, max free RAM)"
+    echo "  [2] GUI      (Xorg + Vivante GC600 Glamor + i3wm + Stylus + GTK3 fix)"
+    read -r -p "Choice [1/2] (default: 2): " mode_ans
+    case "$mode_ans" in
+        1|cui|CUI)
+            GUI_MODE=0
+            ;;
+        ""|2|gui|GUI)
+            GUI_MODE=1
+            ;;
+        *)
+            echo "Invalid choice: $mode_ans"
+            exit 1
+            ;;
+    esac
+fi
+
+if [ "$GUI_MODE" = "1" ]; then
+    PROFILE_LABEL="GUI (Xorg + Vivante GC600 Glamor + i3wm + Stylus)"
+    if [ ! -d "$X11_DIR" ]; then
+        echo "ERROR: X11 config directory not found: $X11_DIR" >&2
+        echo "Please run this script from the ExHacked-Word repository." >&2
+        exit 1
+    fi
+else
+    PROFILE_LABEL="CUI-only (lightweight console + Wi-Fi + ALSA)"
+fi
+
+echo ""
+echo "Target partition : $PART"
+echo "Install profile  : $PROFILE_LABEL"
 lsblk "$PART"
 echo ""
-read -r -p "Format $PART as ext4 and install Alpine Linux armv7? [y/N] " ans
+read -r -p "Format $PART as ext4 and install Alpine Linux armv7 ($PROFILE_LABEL)? [y/N] " ans
 case "$ans" in
     y|Y|yes|YES) ;;
     *) echo "Aborted."; exit 1 ;;
@@ -31,12 +122,23 @@ esac
 
 umount "$PART" 2>/dev/null || true
 
-echo "[1/5] Formatting $PART as ext4..."
+echo "[1/6] Formatting $PART as ext4..."
 mkfs.ext4 -F -L EXWORD_ROOT "$PART"
 
 MNT="$(mktemp -d /tmp/exword-alpine.XXXXXX)"
 TMPDIR="$(mktemp -d /tmp/exword-dl.XXXXXX)"
+CHROOT_MOUNTED=0
+COPIED_QEMU=""
 cleanup() {
+    if [ -n "$COPIED_QEMU" ] && [ -f "$COPIED_QEMU" ]; then
+        rm -f "$COPIED_QEMU" || true
+    fi
+    if [ "$CHROOT_MOUNTED" = "1" ]; then
+        umount "$MNT/dev" 2>/dev/null || true
+        umount "$MNT/proc" 2>/dev/null || true
+        umount "$MNT/sys" 2>/dev/null || true
+        CHROOT_MOUNTED=0
+    fi
     sync
     umount "$MNT" 2>/dev/null || true
     rmdir "$MNT" 2>/dev/null || true
@@ -46,7 +148,7 @@ trap cleanup EXIT
 
 mount "$PART" "$MNT"
 
-echo "[2/5] Fetching latest Alpine Linux armv7 minirootfs..."
+echo "[2/6] Fetching latest Alpine Linux armv7 minirootfs..."
 BASE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/armv7"
 YAML="$TMPDIR/latest-releases.yaml"
 if command -v curl >/dev/null 2>&1; then
@@ -67,10 +169,10 @@ else
     wget -O "$TMPDIR/$TAR_NAME" "$BASE_URL/$TAR_NAME"
 fi
 
-echo "[3/5] Extracting Alpine minirootfs into $MNT ..."
+echo "[3/6] Extracting Alpine minirootfs into $MNT ..."
 tar -xzf "$TMPDIR/$TAR_NAME" -C "$MNT" --numeric-owner
 
-echo "[4/5] Configuring Alpine Linux for CASIO EX-word DY890..."
+echo "[4/6] Configuring Alpine Linux for CASIO EX-word DY890..."
 mkdir -p "$MNT"/{boot,dev,proc,sys,tmp,run,etc/init.d,etc/udhcpc,etc/profile.d,usr/local/bin}
 
 echo "exword-dy890" > "$MNT/etc/hostname"
@@ -155,6 +257,11 @@ echo "  Alpine Linux (armv7) on CASIO EX-word DY890"       > /dev/tty1
 echo "  Login: root (no password initially; run passwd)"   > /dev/tty1
 echo "  Wi-Fi: wifi scan / wifi connect <SSID> <PASS>"    > /dev/tty1
 echo "         wifi save <SSID> <PASS>  (auto on boot)"   > /dev/tty1
+if [ -x /usr/bin/startx ]; then
+    echo "  GUI:   startx -- vt1  (Xorg + i3wm + Vivante)" > /dev/tty1
+elif [ -x /usr/local/bin/exword-install-gui ]; then
+    echo "  GUI:   connect Wi-Fi, then run: exword-install-gui" > /dev/tty1
+fi
 echo "====================================================" > /dev/tty1
 EOF
 chmod +x "$MNT/etc/init.d/rcS"
@@ -282,11 +389,130 @@ export PS1='exword:\w# '
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EOF
 
+# Default ALSA config (auto-resamples 44.1kHz -> 48kHz for SAI0 hardware)
+cat > "$MNT/etc/asound.conf" << 'EOF'
+pcm.!default {
+    type plug
+    slave.pcm "hw:0,0"
+}
+ctl.!default {
+    type hw
+    card 0
+}
+EOF
+
 # Enable community repo in /etc/apk/repositories as well
 sed -i 's|^#\(.*/community\)|\1|' "$MNT/etc/apk/repositories" 2>/dev/null || true
 
-echo "[5/5] Syncing and unmounting..."
+GUI_PREINSTALLED=0
+if [ "$GUI_MODE" = "1" ]; then
+    echo "[5/6] Deploying GUI configs (Xorg + Vivante Glamor + i3wm + GTK3 fix)..."
+    mkdir -p "$MNT/etc/X11/xorg.conf.d" "$MNT/root/.config/i3" \
+             "$MNT/usr/local/lib" "$MNT/usr/local/src"
+
+    cp "$X11_DIR/10-exword.conf" "$MNT/etc/X11/xorg.conf.d/10-exword.conf"
+    cp "$X11_DIR/xserverrc"      "$MNT/root/.xserverrc"
+    cp "$X11_DIR/xinitrc"        "$MNT/root/.xinitrc"
+    cp "$X11_DIR/Xresources"     "$MNT/root/.Xresources"
+    cp "$X11_DIR/i3.config"      "$MNT/root/.config/i3/config"
+    cp "$X11_DIR/exword-status"  "$MNT/usr/local/bin/exword-status"
+    cp "$X11_DIR/glycin_fix.c"   "$MNT/usr/local/src/glycin_fix.c"
+
+    chmod +x "$MNT/root/.xserverrc" "$MNT/root/.xinitrc" "$MNT/usr/local/bin/exword-status"
+
+    cat > "$MNT/etc/profile.d/glycin_fix.sh" << 'EOF'
+if [ -f /usr/local/lib/libglycin_fix.so ]; then
+    case ":${LD_PRELOAD:-}:" in
+        *:/usr/local/lib/libglycin_fix.so:*) ;;
+        *) export LD_PRELOAD="/usr/local/lib/libglycin_fix.so${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+    esac
+fi
+EOF
+
+    cat > "$MNT/usr/local/bin/exword-install-gui" << 'EOF'
+#!/bin/sh
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+echo ">>> Installing Xorg + Vivante Mesa (etnaviv/kmsro) + i3wm + fonts + ALSA..."
+apk add --no-cache \
+    xorg-server xinit xf86-input-evdev \
+    mesa-dri-gallium mesa-demos \
+    i3wm dmenu xterm xsetroot \
+    font-dejavu font-misc-misc \
+    alsa-utils
+
+if [ -f /usr/local/src/glycin_fix.c ]; then
+    echo ">>> Building /usr/local/lib/libglycin_fix.so (128 MiB GTK3/glycin workaround)..."
+    mkdir -p /usr/local/lib
+    apk add --no-cache --virtual .exword-glycin-build gcc musl-dev
+    gcc -shared -fPIC -O2 -Wall /usr/local/src/glycin_fix.c -o /usr/local/lib/libglycin_fix.so -ldl
+    apk del .exword-glycin-build
+fi
+
+echo ""
+echo "GUI installation complete! Start X11 on EX-word with:"
+echo "  startx -- vt1"
+EOF
+    chmod +x "$MNT/usr/local/bin/exword-install-gui"
+
+    if [ "$SKIP_CHROOT" = "0" ]; then
+        CAN_CHROOT=0
+        if chroot "$MNT" /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+            CAN_CHROOT=1
+        elif QEMU_BIN="$(command -v qemu-arm-static 2>/dev/null || command -v qemu-arm 2>/dev/null || true)" && [ -n "$QEMU_BIN" ]; then
+            cp "$QEMU_BIN" "$MNT/usr/bin/$(basename "$QEMU_BIN")"
+            COPIED_QEMU="$MNT/usr/bin/$(basename "$QEMU_BIN")"
+            if chroot "$MNT" /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+                CAN_CHROOT=1
+            else
+                rm -f "$COPIED_QEMU"
+                COPIED_QEMU=""
+            fi
+        fi
+
+        if [ "$CAN_CHROOT" = "1" ]; then
+            echo ">>> ARMv7 chroot available on host — pre-installing Alpine GUI packages now..."
+            mount --bind /dev "$MNT/dev"
+            mount -t proc proc "$MNT/proc"
+            mount -t sysfs sysfs "$MNT/sys"
+            CHROOT_MOUNTED=1
+            chroot "$MNT" /usr/local/bin/exword-install-gui
+            umount "$MNT/dev"
+            umount "$MNT/proc"
+            umount "$MNT/sys"
+            CHROOT_MOUNTED=0
+            if [ -n "$COPIED_QEMU" ] && [ -f "$COPIED_QEMU" ]; then
+                rm -f "$COPIED_QEMU"
+                COPIED_QEMU=""
+            fi
+            GUI_PREINSTALLED=1
+        else
+            echo ">>> Note: ARMv7 chroot (qemu-user-static) is not available on this host."
+            echo "    All X11/i3wm configs and /usr/local/bin/exword-install-gui have been copied."
+            echo "    After booting EX-word and connecting Wi-Fi, run: exword-install-gui"
+        fi
+    else
+        echo ">>> --no-chroot specified; skipped host package pre-installation."
+        echo "    After booting EX-word and connecting Wi-Fi, run: exword-install-gui"
+    fi
+else
+    echo "[5/6] CUI-only profile selected (skipping GUI configuration)."
+fi
+
+echo "[6/6] Syncing and unmounting..."
 sync
 echo ""
-echo "DONE! Alpine Linux (armv7) installed onto $PART."
-echo "Make sure ZIMAGE on partition 1 (FAT32) is updated, then boot EX-word!"
+echo "DONE! Alpine Linux (armv7) installed onto $PART [$PROFILE_LABEL]."
+if [ "$GUI_MODE" = "1" ]; then
+    echo "Make sure ZIMAGE on partition 1 (FAT32) was built with EXWORD_GUI=1 (default)."
+    if [ "$GUI_PREINSTALLED" = "1" ]; then
+        echo "GUI packages are already installed! After booting EX-word, run: startx -- vt1"
+    else
+        echo "After booting EX-word, connect Wi-Fi and run: exword-install-gui"
+        echo "Then launch the desktop with: startx -- vt1"
+    fi
+else
+    echo "Tip: You can build a lighter kernel with EXWORD_GUI=0 (no DRM/CMA) for max free RAM."
+fi
+echo "Boot EX-word via DEVELOPER MENU -> EXECUTE SECURE ADDIN!"

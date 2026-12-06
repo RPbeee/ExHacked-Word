@@ -1,6 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 
+case "${EXWORD_GUI:-1}" in
+    1|yes|true|gui|GUI)
+        EXWORD_GUI_ENABLED=1
+        echo ">>> Kernel build profile: GUI (DRM/KMS + Vivante etnaviv GPU + ROHM touchscreen + namespaces/seccomp)"
+        ;;
+    0|no|false|cui|CUI)
+        EXWORD_GUI_ENABLED=0
+        echo ">>> Kernel build profile: CUI-only (lightweight fbdev + no DRM/GPU/CMA reservation)"
+        ;;
+    *)
+        echo "Invalid EXWORD_GUI='${EXWORD_GUI}' (expected 0/cui or 1/gui)" >&2
+        exit 1
+        ;;
+esac
+
 SRC=/build/linux-6.12
 OBJ=/build/obj-exword
 INITRAMFS=/build/initramfs
@@ -430,8 +445,6 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable AEABI \
     --enable VFP \
     --enable NEON \
-    --disable HZ_100 \
-    --enable HZ_250 \
     --enable KERNEL_GZIP \
     --enable PRINTK \
     --enable PRINTK_TIME \
@@ -454,14 +467,6 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable INOTIFY_USER \
     --enable FANOTIFY \
     --enable SWAP \
-    --enable SECCOMP \
-    --enable SECCOMP_FILTER \
-    --enable NAMESPACES \
-    --enable UTS_NS \
-    --enable IPC_NS \
-    --enable USER_NS \
-    --enable PID_NS \
-    --enable NET_NS \
     --enable FHANDLE \
     --enable ADVISE_SYSCALLS \
     --enable MEMBARRIER \
@@ -523,15 +528,6 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable SERIAL_FSL_LPUART_CONSOLE \
     --enable FB \
     --enable FB_DEVICE \
-    --disable FB_EXWORD \
-    --enable DRM \
-    --enable DRM_FBDEV_EMULATION \
-    --enable DRM_EXWORD \
-    --enable DRM_ETNAVIV \
-    --disable DRM_ETNAVIV_THERMAL \
-    --enable CMA \
-    --enable DMA_CMA \
-    --set-val CMA_SIZE_MBYTES 24 \
     --enable FRAMEBUFFER_CONSOLE \
     --enable FONTS \
     --enable FONT_8x16 \
@@ -539,10 +535,8 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable LOGO_LINUX_CLUT224 \
     --enable INPUT \
     --enable INPUT_KEYBOARD \
-    --enable INPUT_TOUCHSCREEN \
     --enable INPUT_EVDEV \
     --enable KEYBOARD_EXWORD_MU \
-    --enable TOUCHSCREEN_EXWORD \
     --enable NET \
     --enable INET \
     --enable IPV6 \
@@ -567,59 +561,122 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable STACKTRACE \
     --enable KALLSYMS
 
+if [ "$EXWORD_GUI_ENABLED" = "1" ]; then
+    "$SRC/scripts/config" --file "$OBJ/.config" \
+        --disable HZ_100 \
+        --enable HZ_250 \
+        --enable SECCOMP \
+        --enable SECCOMP_FILTER \
+        --enable NAMESPACES \
+        --enable UTS_NS \
+        --enable IPC_NS \
+        --enable USER_NS \
+        --enable PID_NS \
+        --enable NET_NS \
+        --disable FB_EXWORD \
+        --enable DRM \
+        --enable DRM_FBDEV_EMULATION \
+        --enable DRM_EXWORD \
+        --enable DRM_ETNAVIV \
+        --disable DRM_ETNAVIV_THERMAL \
+        --enable CMA \
+        --enable DMA_CMA \
+        --set-val CMA_SIZE_MBYTES 24 \
+        --enable INPUT_TOUCHSCREEN \
+        --enable TOUCHSCREEN_EXWORD
+else
+    "$SRC/scripts/config" --file "$OBJ/.config" \
+        --enable HZ_100 \
+        --disable HZ_250 \
+        --enable FB_EXWORD \
+        --disable DRM \
+        --disable DRM_FBDEV_EMULATION \
+        --disable DRM_EXWORD \
+        --disable DRM_ETNAVIV \
+        --disable CMA \
+        --disable DMA_CMA \
+        --disable INPUT_TOUCHSCREEN \
+        --disable TOUCHSCREEN_EXWORD
+fi
+
 make -C "$SRC" O="$OBJ" olddefconfig
 
-# Hard-assert all critical features (fbdev + fbcon + logo + USB Gadget!)
-for sym in \
-    CONFIG_MMU=y \
-    CONFIG_SOC_IMX7ULP=y \
-    CONFIG_MULTIUSER=y \
-    CONFIG_COMPAT_32BIT_TIME=y \
-    CONFIG_MODULES=y \
-    CONFIG_MODULE_UNLOAD=y \
-    CONFIG_CPU_FREQ=y \
-    CONFIG_EXWORD_CPUFREQ=y \
-    CONFIG_CPU_FREQ_DEFAULT_GOV_USERSPACE=y \
-    CONFIG_FUTEX=y \
-    CONFIG_EPOLL=y \
-    CONFIG_SHMEM=y \
-    CONFIG_SWAP=y \
-    CONFIG_NAMESPACES=y \
-    CONFIG_USER_NS=y \
-    CONFIG_SECCOMP_FILTER=y \
-    CONFIG_UNIX98_PTYS=y \
-    CONFIG_EXT4_FS=y \
-    CONFIG_FB=y \
-    CONFIG_HZ_250=y \
-    CONFIG_DRM=y \
-    CONFIG_DRM_FBDEV_EMULATION=y \
-    CONFIG_DRM_EXWORD=y \
-    CONFIG_DRM_ETNAVIV=y \
-    CONFIG_FRAMEBUFFER_CONSOLE=y \
-    CONFIG_LOGO_LINUX_CLUT224=y \
-    CONFIG_USB_GADGET=y \
-    CONFIG_USB_MXS_PHY=y \
-    CONFIG_USB_CHIPIDEA=y \
-    CONFIG_USB_CHIPIDEA_UDC=y \
-    CONFIG_USB_CHIPIDEA_IMX=y \
-    CONFIG_USB_G_SERIAL=y \
-    CONFIG_INPUT=y \
-    CONFIG_KEYBOARD_EXWORD_MU=y \
-    CONFIG_TOUCHSCREEN_EXWORD=y \
-    CONFIG_NET=y \
-    CONFIG_INET=y \
-    CONFIG_PACKET=y \
-    CONFIG_NETDEVICES=y \
-    CONFIG_EXWORD_WINC1500=y \
-    CONFIG_POWER_SUPPLY=y \
-    CONFIG_EXWORD_POWER=y \
-    CONFIG_SOUND=y \
-    CONFIG_SND=y \
-    CONFIG_SND_PCM=y \
-    CONFIG_SND_EXWORD_AUDIO=y; do
+# Hard-assert all critical features
+REQUIRED_SYMS=(
+    CONFIG_MMU=y
+    CONFIG_SOC_IMX7ULP=y
+    CONFIG_MULTIUSER=y
+    CONFIG_COMPAT_32BIT_TIME=y
+    CONFIG_MODULES=y
+    CONFIG_MODULE_UNLOAD=y
+    CONFIG_CPU_FREQ=y
+    CONFIG_EXWORD_CPUFREQ=y
+    CONFIG_CPU_FREQ_DEFAULT_GOV_USERSPACE=y
+    CONFIG_FUTEX=y
+    CONFIG_EPOLL=y
+    CONFIG_SHMEM=y
+    CONFIG_SWAP=y
+    CONFIG_UNIX98_PTYS=y
+    CONFIG_EXT4_FS=y
+    CONFIG_FB=y
+    CONFIG_FRAMEBUFFER_CONSOLE=y
+    CONFIG_LOGO_LINUX_CLUT224=y
+    CONFIG_USB_GADGET=y
+    CONFIG_USB_MXS_PHY=y
+    CONFIG_USB_CHIPIDEA=y
+    CONFIG_USB_CHIPIDEA_UDC=y
+    CONFIG_USB_CHIPIDEA_IMX=y
+    CONFIG_USB_G_SERIAL=y
+    CONFIG_INPUT=y
+    CONFIG_KEYBOARD_EXWORD_MU=y
+    CONFIG_NET=y
+    CONFIG_INET=y
+    CONFIG_PACKET=y
+    CONFIG_NETDEVICES=y
+    CONFIG_EXWORD_WINC1500=y
+    CONFIG_POWER_SUPPLY=y
+    CONFIG_EXWORD_POWER=y
+    CONFIG_SOUND=y
+    CONFIG_SND=y
+    CONFIG_SND_PCM=y
+    CONFIG_SND_EXWORD_AUDIO=y
+)
+if [ "$EXWORD_GUI_ENABLED" = "1" ]; then
+    REQUIRED_SYMS+=(
+        CONFIG_HZ_250=y
+        CONFIG_NAMESPACES=y
+        CONFIG_USER_NS=y
+        CONFIG_SECCOMP_FILTER=y
+        CONFIG_DRM=y
+        CONFIG_DRM_FBDEV_EMULATION=y
+        CONFIG_DRM_EXWORD=y
+        CONFIG_DRM_ETNAVIV=y
+        CONFIG_CMA=y
+        CONFIG_DMA_CMA=y
+        CONFIG_TOUCHSCREEN_EXWORD=y
+    )
+else
+    REQUIRED_SYMS+=(
+        CONFIG_HZ_100=y
+        CONFIG_FB_EXWORD=y
+        CONFIG_FB_DEFERRED_IO=y
+    )
+fi
+
+for sym in "${REQUIRED_SYMS[@]}"; do
     grep -q "^${sym}$" "$OBJ/.config" || { echo "MISSING REQUIRED CONFIG: $sym"; grep "${sym%%=*}" "$OBJ/.config" || true; exit 1; }
 done
-echo "ALL REQUIRED FB + KBD + USB + WIFI CONFIG SYMBOLS VERIFIED!"
+if [ "$EXWORD_GUI_ENABLED" = "0" ]; then
+    for forbidden in CONFIG_DRM=y CONFIG_DRM_EXWORD=y CONFIG_DRM_ETNAVIV=y CONFIG_CMA=y; do
+        if grep -q "^${forbidden}$" "$OBJ/.config"; then
+            echo "UNEXPECTED GUI CONFIG IN CUI-ONLY BUILD: $forbidden"
+            exit 1
+        fi
+    done
+    echo "ALL REQUIRED CUI-ONLY CONFIG SYMBOLS VERIFIED!"
+else
+    echo "ALL REQUIRED GUI + DRM + GPU + TOUCH + KBD + USB + WIFI CONFIG SYMBOLS VERIFIED!"
+fi
 
 # 4. Build zImage and DTB!
 NPROC=$(nproc)
