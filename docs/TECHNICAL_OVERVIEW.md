@@ -73,6 +73,9 @@ NXP i.MX 7ULP は **Cortex-A7（メイン）** と **Cortex-M4（リアルタイ
 
 > 公開リポジトリの `bootloader/pack_exupdate.py` にはファームウェア由来の鍵バイト列を含めず、`--firmware DATAOUT.BIN` で手元のダンプから VA `0x60148f34..0x60148f74` を自動抽出する設計にしています。
 
+### 2.1.1 平文ローダ `TEST MENU -> OS UPDATE` (`UPDADN_Z.BIN`, 推奨)
+追加解析の結果、`TEST MENU` 直下の **`OS UPDATE`**（`0x600527bc -> 0x6003905c -> 0x6003926c`）は `\crd0\UPDADN_Z.BIN`（`Z..A, 9..1` の降順探索）を **平文・AES なし・40 MiB パディングなし**（128 B のブロック B ヘッダ＋`boot.bin` の計約 7.3 KB）で読み込み、まったく同じ実行環境（`0x63700000` RWX・割込禁止・`blx 0x63700080`）へ遷移することが判明しました。`bootloader/pack_updadn.py`（`make -C bootloader updadn`）を使えば、ファームウェアダンプや鍵抽出を一切行わず Linux 6.12 を起動できます。
+
 ### 2.2 ベアメタル実機プローブ (`dumper.c`) による前提条件の確定
 Linux ブート前に `dumper.c` を `0x63700080` から実行し、ランタイム状態を実測しました。
 

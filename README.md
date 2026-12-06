@@ -10,7 +10,7 @@
 
 | 機能 | ハードウェア / 実装 | Linux デバイス / 状態 |
 |---|---|---|
-| **ブートローダ** | `DEVELOPER MENU -> EXECUTE SECURE ADDIN` (`EXUPDATE.bin`) | 非破壊・SD カード起動（内蔵 eMMC は完全無改変） |
+| **ブートローダ** | `TEST MENU -> OS UPDATE` (`UPDADN_Z.BIN`, 平文 7.3 KB・鍵不要)<br>（従来の `DEVELOPER MENU -> EXECUTE SECURE ADDIN` も互換対応） | 非破壊・SD カード起動（内蔵 eMMC は完全無改変） |
 | **ディスプレイ (DRM/KMS)** | 864×480 RGB565 FlexBus MIPI-DBI LCD (`0xB0000000`, HX8398 系)<br>64×64 ARGB8888 カーソルプレーン + 差分矩形 `writesl()` 転送 | `/dev/dri/card0` (`panel-mipi-dbi`) + `/dev/fb0` (`fbcon`) ([exword_drm.c](kernel/drivers/exword_drm.c)) |
 | **3D / 2D GPU** | Vivante **GC600 / GC7000NanoUltra** (`0x41800000`, 3D) + **GC320** (`0x41880000`, 2D) | `/dev/dri/renderD128` (`etnaviv` DRM + Mesa `kmsro` OpenGL 2.0/2.1 & GLES 2.0) |
 | **タッチパネル / スタイラス** | **ROHM BU21029MUV** (`LPI2C1 @ 0x41035000`, addr `0x40`) + `PTB3` PENIRQ<br>M4 SRAM (`0x1ffea3f4`) の工場キャリブレーション値を自動読込 | `/dev/input/event1` (`ABS_X`/`ABS_Y`/`BTN_TOUCH`, 100 Hz) ([exword_touch.c](kernel/drivers/exword_touch.c)) |
@@ -61,12 +61,13 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 .
 ├── README.md
 ├── bootloader/
-│   ├── Makefile                   # boot.bin / dumper.bin / EXUPDATE.bin ビルド
+│   ├── Makefile                   # boot.bin / UPDADN_Z.BIN / EXUPDATE.bin / dumper.bin ビルド
 │   ├── boot.c                     # 常設 ARM32 Linux ブートローダ (LCD + uSDHC0 FAT32 -> zImage/DTB)
 │   ├── dumper.c                   # 実機レジスタ・RAM 調査用ベアメタルダンプツール
 │   ├── build_payload.py           # 初期実機検証用 A32 最小ペイロード生成スクリプト
 │   ├── elf2bin.py                 # 依存なし単一オブジェクト ARM32 ELF -> フラットバイナリ変換
-│   └── pack_exupdate.py           # EXUPDATE.bin パッカ（鍵は手元の dataout.img から抽出）
+│   ├── pack_updadn.py             # 平文 UPDADN_Z.BIN パッカ（TEST MENU -> OS UPDATE 用・鍵不要 7.3 KB）
+│   └── pack_exupdate.py           # 旧 EXUPDATE.bin パッカ（EXECUTE SECURE ADDIN 用・要ダンプ鍵抽出）
 ├── kernel/
 │   ├── Dockerfile.builder         # Linux 6.12 ARMv7 クロスビルド用 Docker イメージ定義
 │   ├── make_kernel.sh             # Linux 6.12 + BusyBox initramfs 一括ビルド（GUI / CUI 切替対応）
@@ -103,15 +104,24 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 
 ## クイックスタート
 
-### 1. ブートローダ (`EXUPDATE.bin`) のビルド
+### 1. ブートローダ (`UPDADN_Z.BIN`) のビルド
 
-本リポジトリにはカシオ純正ファームウェアおよび AES 鍵は含まれていません。ご自身の端末からダンプしたファームウェアイメージ（`DATAOUT.BIN`）を指定すると、`pack_exupdate.py` が必要な鍵/IV を自動抽出して `EXUPDATE.bin` を生成します。
+`TEST MENU -> OS UPDATE` が読み込む平文ローダ形式（`UPDADN_Z.BIN`, 約 7.3 KB）を使用するため、**ファームウェアダンプや AES 鍵の抽出は一切不要**です。
 
 ```sh
 cd bootloader
-make boot.bin
+make updadn       # ../UPDADN_Z.BIN (~7.3 KB) を生成
+```
+
+<details>
+<summary>従来の暗号化ローダ (<code>EXUPDATE.bin</code> / <code>EXECUTE SECURE ADDIN</code>) を使う場合</summary>
+
+ご自身の端末からダンプしたファームウェア（`dataout.img`）を指定してビルドできます：
+```sh
+cd bootloader
 make exupdate FIRMWARE=../dataout.img OUT=../EXUPDATE.bin
 ```
+</details>
 
 ### 2. Linux 6.12 カーネル (`ZIMAGE` / `EXWORD.DTB`) のビルド
 
@@ -145,7 +155,7 @@ docker run --rm \
 ### 3. microSD カードのセットアップ
 
 microSD カードを以下のようにパーティション分割します：
-- **第 1 パーティション (FAT32)**: `EXUPDATE.bin`, `linux_out/ZIMAGE`, `linux_out/EXWORD.DTB` をルートへ配置
+- **第 1 パーティション (FAT32)**: `UPDADN_Z.BIN`, `linux_out/ZIMAGE`, `linux_out/EXWORD.DTB` をルートへ配置
 - **第 2 パーティション (ext4, 任意)**: 永続 Alpine Linux ルート FS を入れる場合、Linux PC 上で以下を実行（`--cui` / `--gui` 省略時は対話メニューで選択可能）：
   ```sh
   # GUI 構成（Xorg + Vivante GC600 Glamor + i3wm + スタイラス + GTK3 対策を組み込み）
@@ -160,7 +170,7 @@ microSD カードを以下のようにパーティション分割します：
 ### 4. 実機での起動
 
 1. microSD カードを EX-word DY890 に挿入（USB 給電推奨）。
-2. `DEVELOPER MENU` → **`EXECUTE SECURE ADDIN`** を実行。
+2. `TEST MENU` → **`OS UPDATE`** を実行（`NOW LOADING UPDATE MODULE 0:Z .. OK`）。
 3. ブートローダが `ZIMAGE` と `EXWORD.DTB` を読み込み、Linux 6.12（および Alpine Linux）が起動します！
 
 ---

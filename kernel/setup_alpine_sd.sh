@@ -11,7 +11,7 @@
 #   --no-chroot    Skip host chroot/qemu-arm pre-install (install GUI packages on EX-word later)
 #   EXWORD_GUI=0|1 Environment variable alternative to --cui / --gui
 #
-# Partition 1 (FAT32: EXUPDATE.bin, ZIMAGE, EXWORD.DTB) is NOT touched.
+# Partition 1 (FAT32: UPDADN_Z.BIN, ZIMAGE, EXWORD.DTB) is NOT touched.
 set -euo pipefail
 
 usage() {
@@ -525,4 +525,4 @@ if [ "$GUI_MODE" = "1" ]; then
 else
     echo "Tip: You can build a lighter kernel with EXWORD_GUI=0 (no DRM/CMA) for max free RAM."
 fi
-echo "Boot EX-word via DEVELOPER MENU -> EXECUTE SECURE ADDIN!"
+echo "Boot EX-word via TEST MENU -> OS UPDATE!"

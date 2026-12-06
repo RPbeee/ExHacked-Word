@@ -5,6 +5,7 @@
 #
 # Examples:
 #   make boot.bin
+#   make updadn                        # Plaintext UPDADN_Z.BIN (~16 KB, no keys needed!)
 #   make exupdate FIRMWARE=../dataout.img
 #   make dumper.bin
 
@@ -14,8 +15,9 @@ CFLAGS  ?= --target=armv7a-none-eabi -mcpu=cortex-a7 -marm -Os -ffreestanding \
 BASE    ?= 0x63700080
 FIRMWARE ?= ../dataout.img
 OUT     ?= ../EXUPDATE.bin
+UPDADN_OUT ?= ../UPDADN_Z.BIN
 
-.PHONY: all clean exupdate
+.PHONY: all clean updadn exupdate
 
 all: boot.bin
 
@@ -30,6 +32,9 @@ dumper.o: dumper.c
 
 dumper.bin: dumper.o elf2bin.py
 	python3 elf2bin.py $< --base $(BASE) -o $@
+
+updadn: boot.bin pack_updadn.py
+	python3 pack_updadn.py --code boot.bin -o "$(UPDADN_OUT)"
 
 exupdate: boot.bin pack_exupdate.py
 	python3 pack_exupdate.py --firmware "$(FIRMWARE)" --code boot.bin -o "$(OUT)"

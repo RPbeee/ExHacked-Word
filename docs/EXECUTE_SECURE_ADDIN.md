@@ -122,4 +122,13 @@ file_off = VA - 0x60000000 + 0x01090200
 - **RSA/ECDSA 等の非対称署名は無し**。暗号化はファーム内に固定格納された対称鍵（AES-128-CBC, `KEY_R2_1`/`KEY_R2_3`）のみ。
 - 実行条件は「`\crd0\EXUPDATE.bin` + サイズ `>= 0x02800100` + 電源OK + ブロックA(平文) + `0x00140000` 第2ヘッダ(AES `r2=1`) + `0x80` ブロックB/本体(AES `r2=3`, 16B倍数) + 機種ID `DY890\0\0\0` + 各チェックサム + RWX ロード先 (`0x63700000`)」。
 - **2026-12-05**: [build_payload.py](../bootloader/build_payload.py) + [pack_exupdate.py](../bootloader/pack_exupdate.py) で生成した `EXUPDATE.bin` により、**実機での任意 ARM32 ベアメタルコード実行＆LCD直書きに成功**。
-- 補足: `0x6003926c` 側には `SDUPDATE.BIN` 等の平文アドインローダも存在するが、`DEVELOPER MENU -> EXECUTE SECURE ADDIN` 経由の本経路で完全自動化済み。
+
+## 平文ローダ `TEST MENU -> OS UPDATE` (`sub_6003905c` / `sub_6003926c`, 2026-12-07 実機確認済・推奨)
+
+`TEST MENU` 直下の **`OS UPDATE`**（メニュー ID 7, `0x600527bc -> bl 0x6003905c`）は、`EXUPDATE.bin` より遥かに簡潔な **平文アドインローダ** (`sub_6003926c`) を呼び出す。
+
+1. `sub_60039114` が microSD ルート（`\crd0\`）から **`UPDADN_Z.BIN` 〜 `UPDADN_A.BIN`, `UPDADN_9.BIN` 〜 `UPDADN_1.BIN`** を降順探索（`UPDADN_Z.BIN` が最優先）。
+2. 通常 FAT 平文 open (`0x6003952c -> 0x6000ca58(path, 1)`) で開くため、**AES 鍵・40 MiB パディング・ブロック A・第 2 ヘッダ・チェックサムが一切不要**。
+3. 先頭 `0x80` バイトを `sub_60039454` で解析（`"CASIO DY3xx ADDIN MODULE FOR RELEASE ROM\0"`, `+0x30 load`, `+0x34 size`, `+0x38 entry`）し、`0x600149a8` で `0x63700000..0x67100000` を RWX マップ。
+4. ファイル先頭から `size` バイトを `load` (`0x63700000`) へ読み込み、D-cache clean → `dis_dsp` / `loc_cpu` → LCD 電源 OFF (`0x60015d38`) → 400 ms 待機 → `blx entry` (`0x63700080`)。
+5. [pack_updadn.py](../bootloader/pack_updadn.py)（`make -C bootloader updadn`）で **約 7.3 KB の `UPDADN_Z.BIN`** を生成でき、**ファームウェアダンプ不要で実機 Linux 6.12 起動を確認済み**。
