@@ -55,6 +55,36 @@
 		status = "okay";
 	};
 
+	exword_touch: touchscreen@41035000 {
+		compatible = "casio,exword-touch";
+		reg = <0x41035000 0x1000>;
+		status = "okay";
+	};
+
+	gpu_3d: gpu@41800000 {
+		compatible = "vivante,gc";
+		reg = <0x41800000 0x80000>;
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&pcc3 IMX7ULP_CLK_GPU3D>,
+			 <&scg1 IMX7ULP_CLK_GPU_DIV>;
+		clock-names = "core", "bus";
+		assigned-clocks = <&pcc3 IMX7ULP_CLK_GPU3D>;
+		assigned-clock-parents = <&scg1 IMX7ULP_CLK_NIC1_DIV>;
+		status = "okay";
+	};
+
+	gpu_2d: gpu@41880000 {
+		compatible = "vivante,gc";
+		reg = <0x41880000 0x80000>;
+		interrupts = <GIC_SPI 52 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&pcc3 IMX7ULP_CLK_GPU2D>,
+			 <&scg1 IMX7ULP_CLK_GPU_DIV>;
+		clock-names = "core", "bus";
+		assigned-clocks = <&pcc3 IMX7ULP_CLK_GPU2D>;
+		assigned-clock-parents = <&scg1 IMX7ULP_CLK_NIC1_DIV>;
+		status = "okay";
+	};
+
 	cpufreq {
 		compatible = "casio,exword-dy890-cpufreq";
 		clocks = <&smc1 IMX7ULP_CLK_ARM>,

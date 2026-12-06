@@ -103,9 +103,15 @@ struct exword_cpufreq {
 	void __iomem *stock_slots;
 	void __iomem *stock_pending;
 	bool stock_raise_requested;
+	bool boot_freq_applied;
+	u32 boot_freq_khz;
 	int run_uv;
 	struct cpufreq_frequency_table table[ARRAY_SIZE(stock_rates) + 3];
 };
+
+static int exword_cpufreq_set_index(struct exword_cpufreq *data,
+				    struct cpufreq_policy *policy,
+				    unsigned int index, bool is_boot);
 
 static int exword_cpufreq_init(struct cpufreq_policy *policy)
 {
@@ -113,6 +119,33 @@ static int exword_cpufreq_init(struct cpufreq_policy *policy)
 
 	policy->clk = data->clocks[ARM].clk;
 	cpufreq_generic_init(policy, data->table, CPUFREQ_ETERNAL);
+
+	if (data->boot_freq_khz && !data->boot_freq_applied) {
+		unsigned int i, best = 0;
+		unsigned int best_freq = 0;
+
+		data->boot_freq_applied = true;
+		for (i = 0; data->table[i].frequency != CPUFREQ_TABLE_END; i++) {
+			unsigned int f = data->table[i].frequency;
+
+			if (f <= data->boot_freq_khz && f >= best_freq) {
+				best_freq = f;
+				best = i;
+			}
+		}
+		if (best_freq) {
+			int ret = exword_cpufreq_set_index(data, policy, best, true);
+
+			if (ret)
+				dev_warn(data->dev,
+					 "failed to apply boot frequency %u kHz: %d\n",
+					 best_freq, ret);
+			else
+				dev_info(data->dev,
+					 "boot CPU frequency set to %u kHz\n",
+					 best_freq);
+		}
+	}
 	return 0;
 }
 
@@ -424,10 +457,10 @@ restore_voltage:
 	return ret;
 }
 
-static int exword_cpufreq_target(struct cpufreq_policy *policy,
-				 unsigned int index)
+static int exword_cpufreq_set_index(struct exword_cpufreq *data,
+				    struct cpufreq_policy *policy,
+				    unsigned int index, bool is_boot)
 {
-	struct exword_cpufreq *data = cpufreq_get_driver_data();
 	struct clk *arm = policy->clk;
 	struct clk *spll = data->clocks[SPLL].clk;
 	struct clk *pfd = exword_spll_pfd(spll);
@@ -444,7 +477,7 @@ static int exword_cpufreq_target(struct cpufreq_policy *policy,
 	    !clk_is_match(clk_get_parent(arm), data->core) ||
 	    !clk_is_match(clk_get_parent(data->core_mux), spll))
 		return -EBUSY;
-	if (hsrun && data->stock_mu &&
+	if (!is_boot && hsrun && data->stock_mu &&
 	    (!policy->governor || strcmp(policy->governor->name, "userspace")))
 		return -EPERM;
 	if (old_rate == rate)
@@ -478,6 +511,14 @@ static int exword_cpufreq_target(struct cpufreq_policy *policy,
 		dev_err(data->dev, "failed to restore the inactive A7 clock source: %d\n",
 			restore_ret);
 	return ret;
+}
+
+static int exword_cpufreq_target(struct cpufreq_policy *policy,
+				 unsigned int index)
+{
+	struct exword_cpufreq *data = cpufreq_get_driver_data();
+
+	return exword_cpufreq_set_index(data, policy, index, false);
 }
 
 static struct cpufreq_driver exword_cpufreq_driver = {
@@ -643,6 +684,8 @@ static int exword_cpufreq_probe(struct platform_device *pdev)
 	if (data->stock_mu &&
 	    of_property_present(dev->of_node, "casio,experimental-hsrun-720mhz"))
 		exword_cpufreq_enable_720(data, pfd);
+
+	of_property_read_u32(dev->of_node, "casio,boot-freq-khz", &data->boot_freq_khz);
 
 	for (i = 0; i < ARRAY_SIZE(stock_rates); i++) {
 		unsigned long rate = stock_rates[i];

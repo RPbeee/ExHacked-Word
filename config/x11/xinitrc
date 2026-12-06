@@ -1,0 +1,4 @@
+#!/bin/sh
+[ -f "$HOME/.Xresources" ] && xrdb -merge "$HOME/.Xresources"
+xsetroot -solid "#1e1e2e"
+exec i3

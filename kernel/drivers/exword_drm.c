@@ -1,0 +1,865 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * exword_drm.c - DRM/KMS display driver for CASIO EX-word DY890
+ * 864x480 RGB565 FlexBus (0xB0000000) MIPI-DBI LCD.
+ *
+ * Exposes a full atomic KMS pipeline with:
+ *   - Primary plane: RGB565 (fbcon/Tux) and XRGB8888 (Xorg modesetting +
+ *     Glamor + DRI3 + Vivante etnaviv GPU via Mesa kmsro)
+ *   - Cursor plane:  64x64 ARGB8888 hardware-style cursor composited directly
+ *     in the kernel so Xorg never draws/erases a software cursor through
+ *     Glamor (eliminates cursor trails while keeping 40-60 FPS)
+ *   - Burst WC scanline reads (memcpy into L1-cached rowbuf) + X/Y shadow
+ *     dirty-rect diffing + writesl() FlexBus push.
+ */
+
+#include <linux/atomic.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/iosys-map.h>
+#include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/string.h>
+#include <linux/vmalloc.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_crtc_helper.h>
+#include <drm/drm_damage_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_fbdev_dma.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_plane.h>
+#include <drm/drm_plane_helper.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_rect.h>
+#include <drm/drm_simple_kms_helper.h>
+
+extern void exword_lcdcon_handover(void);
+
+#define EXWORD_RGPIO1_PA	0x400F0000UL
+#define EXWORD_LCD_PA		0xB0000000UL
+#define RGPIO1_PSOR_OFF		0x04u
+#define RGPIO1_PCOR_OFF		0x08u
+#define DC_BIT			0x00010000u
+
+#define LCD_W			864u
+#define LCD_H			480u
+#define LCD_STRIDE		(LCD_W * 2u)		/* 1728 bytes/line */
+#define LCD_WORDS		(LCD_W / 2u)		/* 432 u32/line    */
+#define LCD_FB_SIZE		(LCD_STRIDE * LCD_H)	/* 829440 bytes    */
+
+#define CURSOR_MAX_W		64u
+#define CURSOR_MAX_H		64u
+
+#define LCD_BAND_SPLIT_GAP	16u
+
+struct exword_drm_dev {
+	struct drm_device drm;
+	struct drm_plane primary_plane;
+	struct drm_plane cursor_plane;
+	struct drm_crtc crtc;
+	struct drm_encoder encoder;
+	struct drm_connector connector;
+	struct drm_display_mode mode;
+
+	void __iomem *gpio1;
+	void __iomem *lcd;
+
+	/* Cached RGB565 buffers */
+	u8 *primary_buf;	/* Clean primary plane RGB565 (without cursor) */
+	u8 *stage;		/* Composited RGB565 (primary + cursor) */
+	u8 *shadow;		/* Mirror of physical LCD GRAM */
+	u32 rowbuf[LCD_W];	/* L1-cached scanline buffer for burst WC reads */
+
+	/* Cursor state (protected by bus_lock) */
+	bool cursor_visible;
+	struct drm_rect cursor_dst;	/* Screen rect [x1..x2) x [y1..y2) */
+	u32 cursor_src_x;
+	u32 cursor_src_y;
+	u32 cursor_w;
+	u32 cursor_h;
+	u32 cursor_argb[CURSOR_MAX_W * CURSOR_MAX_H];
+
+	/* Accumulated damage for current atomic commit (protected by bus_lock) */
+	bool has_dirty;
+	struct drm_rect dirty_rect;
+
+	struct mutex bus_lock;
+	atomic_t flush_count;
+	u32 last_flush_us;
+	u32 last_lines;
+};
+
+static inline struct exword_drm_dev *drm_to_exword(struct drm_device *drm)
+{
+	return container_of(drm, struct exword_drm_dev, drm);
+}
+
+static inline void lcd_cmd(struct exword_drm_dev *exdev, u8 c)
+{
+	writel_relaxed(DC_BIT, exdev->gpio1 + RGPIO1_PCOR_OFF);
+	dmb();
+	writew_relaxed(c, exdev->lcd);
+	dmb();
+	writel_relaxed(DC_BIT, exdev->gpio1 + RGPIO1_PSOR_OFF);
+	dmb();
+}
+
+static inline void lcd_data16(struct exword_drm_dev *exdev, u16 d)
+{
+	writew_relaxed(d, exdev->lcd);
+	dmb();
+}
+
+static void lcd_push_rect_words(struct exword_drm_dev *exdev,
+				unsigned int wx0, unsigned int wx1,
+				unsigned int y0, unsigned int y1)
+{
+	unsigned int wwords, y;
+	u16 xs, xe, ye;
+
+	if (wx0 >= LCD_WORDS || y0 >= LCD_H)
+		return;
+	if (wx1 > LCD_WORDS)
+		wx1 = LCD_WORDS;
+	if (y1 > LCD_H)
+		y1 = LCD_H;
+	if (wx1 <= wx0 || y1 <= y0)
+		return;
+
+	xs = (u16)(wx0 * 2u);
+	xe = (u16)(wx1 * 2u - 1u);
+	ye = (u16)(y1 - 1u);
+	wwords = wx1 - wx0;
+
+	lcd_cmd(exdev, 0x2A);
+	lcd_data16(exdev, xs >> 8);
+	lcd_data16(exdev, xs & 0xFF);
+	lcd_data16(exdev, xe >> 8);
+	lcd_data16(exdev, xe & 0xFF);
+
+	lcd_cmd(exdev, 0x2B);
+	lcd_data16(exdev, y0 >> 8);
+	lcd_data16(exdev, y0 & 0xFF);
+	lcd_data16(exdev, ye >> 8);
+	lcd_data16(exdev, ye & 0xFF);
+
+	lcd_cmd(exdev, 0x2C);
+
+	if (wx0 == 0 && wx1 == LCD_WORDS) {
+		const u32 *src = (const u32 *)(exdev->stage + y0 * LCD_STRIDE);
+		unsigned int total = (y1 - y0) * LCD_WORDS;
+
+		writesl(exdev->lcd, src, total);
+		memcpy(exdev->shadow + y0 * LCD_STRIDE, src, total * sizeof(u32));
+	} else {
+		for (y = y0; y < y1; y++) {
+			const u32 *src = (const u32 *)(exdev->stage + y * LCD_STRIDE) + wx0;
+			u32 *dst = (u32 *)(exdev->shadow + y * LCD_STRIDE) + wx0;
+
+			writesl(exdev->lcd, src, wwords);
+			memcpy(dst, src, wwords * sizeof(u32));
+		}
+	}
+}
+
+static inline u16 xrgb8888_to_rgb565(u32 px)
+{
+	return (u16)(((px >> 8) & 0xF800u) |
+		     ((px >> 5) & 0x07E0u) |
+		     ((px >> 3) & 0x001Fu));
+}
+
+/* Pre-multiplied or straight ARGB8888 cursor over RGB565 pixel */
+static inline u16 blend_argb_over_rgb565(u32 argb, u16 dst)
+{
+	u32 a = argb >> 24;
+
+	if (a == 0)
+		return dst;
+	if (a == 255)
+		return xrgb8888_to_rgb565(argb);
+
+	{
+		u32 inv = 255u - a;
+		u32 dr = ((dst >> 11) & 0x1Fu) << 3;
+		u32 dg = ((dst >> 5) & 0x3Fu) << 2;
+		u32 db = (dst & 0x1Fu) << 3;
+		/* Xorg ARGB cursors are premultiplied */
+		u32 sr = (argb >> 16) & 0xFFu;
+		u32 sg = (argb >> 8) & 0xFFu;
+		u32 sb = argb & 0xFFu;
+		u32 r = min(255u, sr + ((dr * inv) >> 8));
+		u32 g = min(255u, sg + ((dg * inv) >> 8));
+		u32 b = min(255u, sb + ((db * inv) >> 8));
+
+		return (u16)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+	}
+}
+
+static void exword_mark_dirty_locked(struct exword_drm_dev *exdev,
+				     const struct drm_rect *r)
+{
+	if (!r || r->x2 <= r->x1 || r->y2 <= r->y1)
+		return;
+
+	if (!exdev->has_dirty) {
+		exdev->dirty_rect = *r;
+		exdev->has_dirty = true;
+	} else {
+		if (r->x1 < exdev->dirty_rect.x1)
+			exdev->dirty_rect.x1 = r->x1;
+		if (r->y1 < exdev->dirty_rect.y1)
+			exdev->dirty_rect.y1 = r->y1;
+		if (r->x2 > exdev->dirty_rect.x2)
+			exdev->dirty_rect.x2 = r->x2;
+		if (r->y2 > exdev->dirty_rect.y2)
+			exdev->dirty_rect.y2 = r->y2;
+	}
+}
+
+/*
+ * Composite primary_buf + cursor_argb into stage inside dirty_rect, diff
+ * against shadow, and push only changed tight X/Y sub-rectangles over FlexBus.
+ */
+static void exword_flush_dirty_locked(struct exword_drm_dev *exdev)
+{
+	unsigned int x0, x1, y0, y1, wx0_c, wx1_c, y;
+	unsigned int lines_pushed = 0;
+	bool in_band = false;
+	unsigned int band_y0 = 0, band_y1 = 0;
+	unsigned int band_wx0 = LCD_WORDS, band_wx1 = 0;
+	unsigned int gap = 0;
+	ktime_t t0;
+
+	if (!exdev->has_dirty)
+		return;
+
+	x0 = (unsigned int)max(0, exdev->dirty_rect.x1) & ~1u;
+	x1 = min(LCD_W, ((unsigned int)exdev->dirty_rect.x2 + 1u) & ~1u);
+	y0 = (unsigned int)max(0, exdev->dirty_rect.y1);
+	y1 = min(LCD_H, (unsigned int)exdev->dirty_rect.y2);
+	exdev->has_dirty = false;
+
+	if (x1 <= x0 || y1 <= y0)
+		return;
+
+	t0 = ktime_get();
+	wx0_c = x0 / 2u;
+	wx1_c = x1 / 2u;
+
+	/* 1. Copy clean primary RGB565 pixels into stage inside dirty_rect */
+	{
+		size_t row_bytes = (x1 - x0) * 2u;
+
+		for (y = y0; y < y1; y++) {
+			memcpy(exdev->stage + y * LCD_STRIDE + x0 * 2u,
+			       exdev->primary_buf + y * LCD_STRIDE + x0 * 2u,
+			       row_bytes);
+		}
+	}
+
+	/* 2. Alpha-blend hardware cursor plane if it intersects dirty_rect */
+	if (exdev->cursor_visible) {
+		unsigned int cx0 = max(x0, (unsigned int)max(0, exdev->cursor_dst.x1));
+		unsigned int cx1 = min(x1, (unsigned int)min((int)LCD_W, exdev->cursor_dst.x2));
+		unsigned int cy0 = max(y0, (unsigned int)max(0, exdev->cursor_dst.y1));
+		unsigned int cy1 = min(y1, (unsigned int)min((int)LCD_H, exdev->cursor_dst.y2));
+
+		if (cx1 > cx0 && cy1 > cy0) {
+			unsigned int cx, cy;
+
+			for (cy = cy0; cy < cy1; cy++) {
+				u32 sy = exdev->cursor_src_y + (cy - exdev->cursor_dst.y1);
+				u16 *dst_row = (u16 *)(exdev->stage + cy * LCD_STRIDE);
+
+				if (sy >= exdev->cursor_h)
+					continue;
+				for (cx = cx0; cx < cx1; cx++) {
+					u32 sx = exdev->cursor_src_x + (cx - exdev->cursor_dst.x1);
+					u32 argb;
+
+					if (sx >= exdev->cursor_w)
+						continue;
+					argb = exdev->cursor_argb[sy * CURSOR_MAX_W + sx];
+					if (argb >> 24)
+						dst_row[cx] = blend_argb_over_rgb565(argb, dst_row[cx]);
+				}
+			}
+		}
+	}
+
+	/* 3. Diff stage against shadow and push tight changed rects over FlexBus */
+	for (y = y0; y < y1; y++) {
+		const u32 *src = (const u32 *)(exdev->stage + y * LCD_STRIDE);
+		const u32 *shd = (const u32 *)(exdev->shadow + y * LCD_STRIDE);
+		unsigned int lx0, lx1;
+
+		if (memcmp(src + wx0_c, shd + wx0_c,
+			   (wx1_c - wx0_c) * sizeof(u32)) == 0) {
+			if (in_band) {
+				gap++;
+				if (gap > LCD_BAND_SPLIT_GAP) {
+					lcd_push_rect_words(exdev, band_wx0, band_wx1,
+							    band_y0, band_y1);
+					lines_pushed += band_y1 - band_y0;
+					in_band = false;
+					gap = 0;
+				}
+			}
+			continue;
+		}
+
+		lx0 = wx0_c;
+		while (lx0 < wx1_c && src[lx0] == shd[lx0])
+			lx0++;
+		lx1 = wx1_c;
+		while (lx1 > lx0 && src[lx1 - 1] == shd[lx1 - 1])
+			lx1--;
+		if (lx1 <= lx0)
+			continue;
+
+		if (!in_band) {
+			in_band = true;
+			band_y0 = y;
+			band_y1 = y + 1;
+			band_wx0 = lx0;
+			band_wx1 = lx1;
+			gap = 0;
+		} else {
+			band_y1 = y + 1;
+			if (lx0 < band_wx0)
+				band_wx0 = lx0;
+			if (lx1 > band_wx1)
+				band_wx1 = lx1;
+			gap = 0;
+		}
+	}
+
+	if (in_band) {
+		lcd_push_rect_words(exdev, band_wx0, band_wx1, band_y0, band_y1);
+		lines_pushed += band_y1 - band_y0;
+	}
+
+	if (lines_pushed) {
+		exdev->last_flush_us = (u32)ktime_to_us(ktime_sub(ktime_get(), t0));
+		exdev->last_lines = lines_pushed;
+		atomic_inc(&exdev->flush_count);
+	}
+}
+
+/* ==================== Primary Plane ==================== */
+
+static int exword_primary_atomic_check(struct drm_plane *plane,
+				       struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+	if (!new_state->crtc)
+		return 0;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
+						   DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING,
+						   false, true);
+}
+
+static void exword_primary_atomic_update(struct drm_plane *plane,
+					 struct drm_atomic_state *state)
+{
+	struct exword_drm_dev *exdev = drm_to_exword(plane->dev);
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_shadow_plane_state *shadow_state = to_drm_shadow_plane_state(new_state);
+	struct drm_framebuffer *fb = new_state->fb;
+	const struct iosys_map *map = &shadow_state->data[0];
+	struct drm_rect clip;
+	unsigned int x0, x1, y0, y1, y;
+	const u8 *src_base;
+	int idx;
+
+	if (!fb || !new_state->visible)
+		return;
+	if (!drm_dev_enter(&exdev->drm, &idx))
+		return;
+	if (!drm_atomic_helper_damage_merged(old_state, new_state, &clip))
+		goto out_exit;
+	if (iosys_map_is_null(map) || map->is_iomem)
+		goto out_exit;
+
+	x0 = (unsigned int)max(0, clip.x1) & ~1u;
+	x1 = min(LCD_W, ((unsigned int)clip.x2 + 1u) & ~1u);
+	y0 = (unsigned int)max(0, clip.y1);
+	y1 = min(LCD_H, (unsigned int)clip.y2);
+	if (x1 <= x0 || y1 <= y0)
+		goto out_exit;
+
+	if (drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE))
+		goto out_exit;
+
+	src_base = (const u8 *)map->vaddr + fb->offsets[0];
+
+	mutex_lock(&exdev->bus_lock);
+
+	if (fb->format->format == DRM_FORMAT_RGB565) {
+		size_t row_bytes = (x1 - x0) * 2u;
+
+		for (y = y0; y < y1; y++) {
+			memcpy(exdev->primary_buf + y * LCD_STRIDE + x0 * 2u,
+			       src_base + y * fb->pitches[0] + x0 * 2u,
+			       row_bytes);
+		}
+	} else if (fb->format->format == DRM_FORMAT_XRGB8888) {
+		size_t row_bytes = (x1 - x0) * 4u;
+		unsigned int count = x1 - x0;
+		unsigned int i;
+
+		for (y = y0; y < y1; y++) {
+			const u32 *s = exdev->rowbuf;
+			u32 *d = (u32 *)(exdev->primary_buf + y * LCD_STRIDE + x0 * 2u);
+
+			memcpy(exdev->rowbuf,
+			       src_base + y * fb->pitches[0] + x0 * 4u,
+			       row_bytes);
+
+			for (i = 0; i < count; i += 2) {
+				u32 p0 = xrgb8888_to_rgb565(s[0]);
+				u32 p1 = xrgb8888_to_rgb565(s[1]);
+
+				*d++ = p0 | (p1 << 16);
+				s += 2;
+			}
+		}
+	}
+
+	clip.x1 = x0;
+	clip.x2 = x1;
+	clip.y1 = y0;
+	clip.y2 = y1;
+	exword_mark_dirty_locked(exdev, &clip);
+
+	mutex_unlock(&exdev->bus_lock);
+	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+
+out_exit:
+	drm_dev_exit(idx);
+}
+
+static const struct drm_plane_helper_funcs exword_primary_helper_funcs = {
+	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.atomic_check  = exword_primary_atomic_check,
+	.atomic_update = exword_primary_atomic_update,
+};
+
+/* ==================== Cursor Plane (64x64 ARGB8888) ==================== */
+
+static int exword_cursor_atomic_check(struct drm_plane *plane,
+				      struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+	if (!new_state->crtc)
+		return 0;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
+						   DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING,
+						   true, true);
+}
+
+static void exword_cursor_atomic_update(struct drm_plane *plane,
+					struct drm_atomic_state *state)
+{
+	struct exword_drm_dev *exdev = drm_to_exword(plane->dev);
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_shadow_plane_state *shadow_state = to_drm_shadow_plane_state(new_state);
+	struct drm_framebuffer *fb = new_state->fb;
+	const struct iosys_map *map = &shadow_state->data[0];
+	unsigned int w, h, y;
+	const u8 *src_base;
+	int idx;
+
+	if (!drm_dev_enter(&exdev->drm, &idx))
+		return;
+
+	mutex_lock(&exdev->bus_lock);
+
+	/* Erase previous cursor position */
+	if (exdev->cursor_visible)
+		exword_mark_dirty_locked(exdev, &exdev->cursor_dst);
+
+	if (!fb || !new_state->visible || iosys_map_is_null(map) || map->is_iomem) {
+		exdev->cursor_visible = false;
+		mutex_unlock(&exdev->bus_lock);
+		drm_dev_exit(idx);
+		return;
+	}
+
+	w = min((unsigned int)fb->width, CURSOR_MAX_W);
+	h = min((unsigned int)fb->height, CURSOR_MAX_H);
+
+	if (drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE) == 0) {
+		src_base = (const u8 *)map->vaddr + fb->offsets[0];
+		for (y = 0; y < h; y++) {
+			memcpy(&exdev->cursor_argb[y * CURSOR_MAX_W],
+			       src_base + y * fb->pitches[0],
+			       w * sizeof(u32));
+		}
+		drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+	}
+
+	exdev->cursor_visible = true;
+	exdev->cursor_dst = new_state->dst;
+	exdev->cursor_src_x = new_state->src.x1 >> 16;
+	exdev->cursor_src_y = new_state->src.y1 >> 16;
+	exdev->cursor_w = w;
+	exdev->cursor_h = h;
+
+	/* Mark new cursor position dirty */
+	exword_mark_dirty_locked(exdev, &exdev->cursor_dst);
+
+	mutex_unlock(&exdev->bus_lock);
+	drm_dev_exit(idx);
+}
+
+static void exword_cursor_atomic_disable(struct drm_plane *plane,
+					 struct drm_atomic_state *state)
+{
+	struct exword_drm_dev *exdev = drm_to_exword(plane->dev);
+
+	mutex_lock(&exdev->bus_lock);
+	if (exdev->cursor_visible) {
+		exword_mark_dirty_locked(exdev, &exdev->cursor_dst);
+		exdev->cursor_visible = false;
+	}
+	mutex_unlock(&exdev->bus_lock);
+}
+
+static const struct drm_plane_helper_funcs exword_cursor_helper_funcs = {
+	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.atomic_check   = exword_cursor_atomic_check,
+	.atomic_update  = exword_cursor_atomic_update,
+	.atomic_disable = exword_cursor_atomic_disable,
+};
+
+static const struct drm_plane_funcs exword_plane_funcs = {
+	.update_plane        = drm_atomic_helper_update_plane,
+	.disable_plane       = drm_atomic_helper_disable_plane,
+	.destroy             = drm_plane_cleanup,
+	DRM_GEM_SHADOW_PLANE_FUNCS,
+};
+
+/* ==================== CRTC / Encoder / Connector ==================== */
+
+static enum drm_mode_status
+exword_crtc_mode_valid(struct drm_crtc *crtc,
+		       const struct drm_display_mode *mode)
+{
+	struct exword_drm_dev *exdev = drm_to_exword(crtc->dev);
+
+	return drm_crtc_helper_mode_valid_fixed(crtc, mode, &exdev->mode);
+}
+
+static void exword_crtc_atomic_flush(struct drm_crtc *crtc,
+				     struct drm_atomic_state *state)
+{
+	struct exword_drm_dev *exdev = drm_to_exword(crtc->dev);
+	int idx;
+
+	if (!crtc->state->active)
+		return;
+	if (!drm_dev_enter(&exdev->drm, &idx))
+		return;
+
+	mutex_lock(&exdev->bus_lock);
+	exword_flush_dirty_locked(exdev);
+	mutex_unlock(&exdev->bus_lock);
+
+	drm_dev_exit(idx);
+}
+
+static void exword_crtc_atomic_enable(struct drm_crtc *crtc,
+				      struct drm_atomic_state *state)
+{
+	struct exword_drm_dev *exdev = drm_to_exword(crtc->dev);
+	struct drm_rect full = { 0, 0, LCD_W, LCD_H };
+	int idx;
+
+	if (!drm_dev_enter(&exdev->drm, &idx))
+		return;
+
+	mutex_lock(&exdev->bus_lock);
+	exword_mark_dirty_locked(exdev, &full);
+	exword_flush_dirty_locked(exdev);
+	mutex_unlock(&exdev->bus_lock);
+
+	drm_dev_exit(idx);
+}
+
+static void exword_crtc_atomic_disable(struct drm_crtc *crtc,
+				       struct drm_atomic_state *state)
+{
+}
+
+static const struct drm_crtc_helper_funcs exword_crtc_helper_funcs = {
+	.mode_valid     = exword_crtc_mode_valid,
+	.atomic_flush   = exword_crtc_atomic_flush,
+	.atomic_enable  = exword_crtc_atomic_enable,
+	.atomic_disable = exword_crtc_atomic_disable,
+};
+
+static const struct drm_crtc_funcs exword_crtc_funcs = {
+	.reset                  = drm_atomic_helper_crtc_reset,
+	.destroy                = drm_crtc_cleanup,
+	.set_config             = drm_atomic_helper_set_config,
+	.page_flip              = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
+};
+
+static int exword_connector_get_modes(struct drm_connector *connector)
+{
+	struct exword_drm_dev *exdev = drm_to_exword(connector->dev);
+
+	return drm_connector_helper_get_modes_fixed(connector, &exdev->mode);
+}
+
+static const struct drm_connector_helper_funcs exword_connector_hfuncs = {
+	.get_modes = exword_connector_get_modes,
+};
+
+static const struct drm_connector_funcs exword_connector_funcs = {
+	.reset                  = drm_atomic_helper_connector_reset,
+	.fill_modes             = drm_helper_probe_single_connector_modes,
+	.destroy                = drm_connector_cleanup,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state   = drm_atomic_helper_connector_destroy_state,
+};
+
+static const struct drm_mode_config_funcs exword_mode_config_funcs = {
+	.fb_create     = drm_gem_fb_create_with_dirty,
+	.atomic_check  = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+static const uint32_t exword_primary_formats[] = {
+	DRM_FORMAT_RGB565,
+	DRM_FORMAT_XRGB8888,
+};
+
+static const uint32_t exword_cursor_formats[] = {
+	DRM_FORMAT_ARGB8888,
+};
+
+static const uint64_t exword_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
+};
+
+static const struct drm_display_mode exword_fixed_mode = {
+	DRM_SIMPLE_MODE(864, 480, 114, 63),
+};
+
+DEFINE_DRM_GEM_DMA_FOPS(exword_drm_fops);
+
+static const struct drm_driver exword_drm_driver = {
+	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+	.fops            = &exword_drm_fops,
+	DRM_GEM_DMA_DRIVER_OPS_VMAP,
+	.name            = "panel-mipi-dbi",
+	.desc            = "CASIO EX-word DY890 FlexBus MIPI-DBI DRM",
+	.date            = "20261206",
+	.major           = 1,
+	.minor           = 0,
+};
+
+static ssize_t fb_stats_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct exword_drm_dev *exdev = dev_get_drvdata(dev);
+
+	if (!exdev)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u %u %u\n",
+			  (u32)atomic_read(&exdev->flush_count),
+			  exdev->last_flush_us, exdev->last_lines);
+}
+static DEVICE_ATTR_RO(fb_stats);
+
+static struct attribute *exword_drm_attrs[] = {
+	&dev_attr_fb_stats.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(exword_drm);
+
+static int exword_drm_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct exword_drm_dev *exdev;
+	struct drm_device *drm;
+	int ret;
+
+	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	exdev = devm_drm_dev_alloc(dev, &exword_drm_driver,
+				   struct exword_drm_dev, drm);
+	if (IS_ERR(exdev))
+		return PTR_ERR(exdev);
+
+	drm = &exdev->drm;
+	mutex_init(&exdev->bus_lock);
+
+	exdev->gpio1 = devm_ioremap(dev, EXWORD_RGPIO1_PA, SZ_4K);
+	exdev->lcd   = devm_ioremap(dev, EXWORD_LCD_PA, SZ_4K);
+	if (!exdev->gpio1 || !exdev->lcd)
+		return -ENOMEM;
+
+	exdev->primary_buf = vzalloc(LCD_FB_SIZE);
+	exdev->stage       = vzalloc(LCD_FB_SIZE);
+	exdev->shadow      = vzalloc(LCD_FB_SIZE);
+	if (!exdev->primary_buf || !exdev->stage || !exdev->shadow) {
+		ret = -ENOMEM;
+		goto err_free_bufs;
+	}
+
+	ret = drmm_mode_config_init(drm);
+	if (ret)
+		goto err_free_bufs;
+
+	drm->mode_config.funcs = &exword_mode_config_funcs;
+	drm->mode_config.min_width       = LCD_W;
+	drm->mode_config.max_width       = LCD_W;
+	drm->mode_config.min_height      = LCD_H;
+	drm->mode_config.max_height      = LCD_H;
+	drm->mode_config.preferred_depth = 24;
+	drm->mode_config.cursor_width    = CURSOR_MAX_W;
+	drm->mode_config.cursor_height   = CURSOR_MAX_H;
+
+	drm_mode_copy(&exdev->mode, &exword_fixed_mode);
+	exdev->mode.clock = exdev->mode.htotal * exdev->mode.vtotal * 60 / 1000;
+
+	/* Primary plane */
+	ret = drm_universal_plane_init(drm, &exdev->primary_plane, 0,
+				       &exword_plane_funcs,
+				       exword_primary_formats,
+				       ARRAY_SIZE(exword_primary_formats),
+				       exword_modifiers,
+				       DRM_PLANE_TYPE_PRIMARY, NULL);
+	if (ret)
+		goto err_free_bufs;
+	drm_plane_helper_add(&exdev->primary_plane, &exword_primary_helper_funcs);
+	drm_plane_enable_fb_damage_clips(&exdev->primary_plane);
+
+	/* Hardware-style cursor plane (64x64 ARGB8888) */
+	ret = drm_universal_plane_init(drm, &exdev->cursor_plane, 0,
+				       &exword_plane_funcs,
+				       exword_cursor_formats,
+				       ARRAY_SIZE(exword_cursor_formats),
+				       exword_modifiers,
+				       DRM_PLANE_TYPE_CURSOR, NULL);
+	if (ret)
+		goto err_free_bufs;
+	drm_plane_helper_add(&exdev->cursor_plane, &exword_cursor_helper_funcs);
+
+	/* CRTC */
+	ret = drm_crtc_init_with_planes(drm, &exdev->crtc,
+					&exdev->primary_plane,
+					&exdev->cursor_plane,
+					&exword_crtc_funcs, NULL);
+	if (ret)
+		goto err_free_bufs;
+	drm_crtc_helper_add(&exdev->crtc, &exword_crtc_helper_funcs);
+
+	/* Encoder */
+	exdev->encoder.possible_crtcs = drm_crtc_mask(&exdev->crtc);
+	ret = drm_simple_encoder_init(drm, &exdev->encoder, DRM_MODE_ENCODER_NONE);
+	if (ret)
+		goto err_free_bufs;
+
+	/* Connector */
+	ret = drm_connector_init(drm, &exdev->connector,
+				 &exword_connector_funcs,
+				 DRM_MODE_CONNECTOR_DPI);
+	if (ret)
+		goto err_free_bufs;
+	drm_connector_helper_add(&exdev->connector, &exword_connector_hfuncs);
+	ret = drm_connector_attach_encoder(&exdev->connector, &exdev->encoder);
+	if (ret)
+		goto err_free_bufs;
+
+	drm_mode_config_reset(drm);
+
+	/* Take over FlexBus LCD cleanly from early exword_lcdcon */
+	exword_lcdcon_handover();
+	mutex_lock(&exdev->bus_lock);
+	lcd_push_rect_words(exdev, 0, LCD_WORDS, 0, LCD_H);
+	mutex_unlock(&exdev->bus_lock);
+
+	platform_set_drvdata(pdev, exdev);
+
+	ret = drm_dev_register(drm, 0);
+	if (ret)
+		goto err_free_bufs;
+
+	drm_fbdev_dma_setup(drm, 16);
+
+	dev_info(dev, "EX-word 864x480 FlexBus MIPI-DBI DRM/KMS ready (primary + 64x64 cursor plane)\n");
+	return 0;
+
+err_free_bufs:
+	vfree(exdev->shadow);
+	vfree(exdev->stage);
+	vfree(exdev->primary_buf);
+	return ret;
+}
+
+static void exword_drm_remove(struct platform_device *pdev)
+{
+	struct exword_drm_dev *exdev = platform_get_drvdata(pdev);
+
+	drm_dev_unplug(&exdev->drm);
+	drm_atomic_helper_shutdown(&exdev->drm);
+	vfree(exdev->shadow);
+	vfree(exdev->stage);
+	vfree(exdev->primary_buf);
+}
+
+static const struct of_device_id exword_drm_of_match[] = {
+	{ .compatible = "casio,exword-flexbus-lcd" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, exword_drm_of_match);
+
+static struct platform_driver exword_drm_driver_plt = {
+	.probe  = exword_drm_probe,
+	.remove = exword_drm_remove,
+	.driver = {
+		.name           = "exword-drm",
+		.of_match_table = exword_drm_of_match,
+		.dev_groups     = exword_drm_groups,
+	},
+};
+module_platform_driver(exword_drm_driver_plt);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("CASIO EX-word DY890 FlexBus MIPI-DBI DRM/KMS Driver");

@@ -1,0 +1,49 @@
+#!/bin/sh
+FB_STATS=/sys/devices/platform/b0000000.display/fb_stats
+prev_frames=""
+tick=0
+ip="no-wifi"
+pwr="BAT ?%"
+
+while true; do
+    # Real LCD FlexBus refresh FPS (delta frames / 1s)
+    if [ -r "$FB_STATS" ]; then
+        read cur_frames last_us last_lines < "$FB_STATS"
+        if [ -n "$prev_frames" ]; then
+            fps="$((cur_frames - prev_frames))fps"
+        else
+            fps="0fps"
+        fi
+        prev_frames="$cur_frames"
+    else
+        fps="-fps"
+    fi
+
+    # CPU frequency (MHz)
+    if [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]; then
+        read khz < /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq
+        cpu="$((khz / 1000))MHz"
+    else
+        cpu="?MHz"
+    fi
+
+    # Refresh RAM, Wi-Fi IP, and battery every 3 seconds to stay lightweight
+    if [ "$((tick % 3))" -eq 0 ]; then
+        mem=$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{printf "%d/%dM", (t-a)/1024, t/1024}' /proc/meminfo 2>/dev/null)
+        ip=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')
+        [ -z "$ip" ] && ip="no-wifi"
+        usb=$(cat /sys/class/power_supply/exword-usb/online 2>/dev/null)
+        cap=$(cat /sys/class/power_supply/exword-battery/capacity 2>/dev/null)
+        if [ "$usb" = "1" ]; then
+            pwr="USB+${cap:-?}%"
+        else
+            pwr="BAT ${cap:-?}%"
+        fi
+    fi
+
+    now=$(date '+%m/%d %H:%M')
+    echo "$fps | CPU $cpu | RAM $mem | $ip | $pwr | $now"
+
+    tick=$((tick + 1))
+    sleep 1
+done

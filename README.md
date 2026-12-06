@@ -11,14 +11,17 @@
 | 機能 | ハードウェア / 実装 | Linux デバイス / 状態 |
 |---|---|---|
 | **ブートローダ** | `DEVELOPER MENU -> EXECUTE SECURE ADDIN` (`EXUPDATE.bin`) | 非破壊・SD カード起動（内蔵 eMMC は完全無改変） |
-| **ディスプレイ** | 864×480 RGB565 FlexBus MIPI-DBI LCD (`0xB0000000`, HX8398 系) | `/dev/fb0` + `fbcon` + 輝度調整 ([exword_fb.c](kernel/drivers/exword_fb.c)) |
+| **ディスプレイ (DRM/KMS)** | 864×480 RGB565 FlexBus MIPI-DBI LCD (`0xB0000000`, HX8398 系)<br>64×64 ARGB8888 カーソルプレーン + 差分矩形 `writesl()` 転送 | `/dev/dri/card0` (`panel-mipi-dbi`) + `/dev/fb0` (`fbcon`) ([exword_drm.c](kernel/drivers/exword_drm.c)) |
+| **3D / 2D GPU** | Vivante **GC600 / GC7000NanoUltra** (`0x41800000`, 3D) + **GC320** (`0x41880000`, 2D) | `/dev/dri/renderD128` (`etnaviv` DRM + Mesa `kmsro` OpenGL 2.0/2.1 & GLES 2.0) |
+| **タッチパネル / スタイラス** | **ROHM BU21029MUV** (`LPI2C1 @ 0x41035000`, addr `0x40`) + `PTB3` PENIRQ<br>M4 SRAM (`0x1ffea3f4`) の工場キャリブレーション値を自動読込 | `/dev/input/event1` (`ABS_X`/`ABS_Y`/`BTN_TOUCH`, 100 Hz) ([exword_touch.c](kernel/drivers/exword_touch.c)) |
 | **物理キーボード** | M4 ドメイン `RGPIO0` 9×8 直接マトリクス走査（48 キー＋Fn 層） | `/dev/input/event0` 同時押し対応 ([exword_mukbd.c](kernel/drivers/exword_mukbd.c)) |
 | **microSD ストレージ** | `uSDHC0` (`0x40370000`) + `PTD6` 電源レギュレータ | `/dev/mmcblk0p1` (FAT32 `/boot`), `/dev/mmcblk0p2` (ext4 Alpine) |
 | **USB シリアル** | ChipIdea USB OTG (`0x40330000`) Gadget CDC-ACM | `/dev/ttyGS0`（ホスト PC からシリアルログイン可能） |
 | **Wi-Fi** | Microchip `ATWINC1510-MR210PB` (FW 19.6.7, Ethernet Bypass Mode)<br>`LPSPI2` を独立 `FIRC_BUS_CLK` (48 MHz, SCK=8 MHz) 駆動 | `wlan0` / WPA2-PSK / DHCP / `sshd` ([exword_winc1500.c](kernel/drivers/exword_winc1500.c)) |
-| **CPU 周波数制御** | i.MX 7ULP Cortex-A7 (`SCG1` / `SMC1` / `PMC1`) | `/sys/devices/system/cpu/cpufreq` 最大 678 MHz（実験 720 MHz）([exword_cpufreq.c](kernel/drivers/exword_cpufreq.c)) |
+| **CPU 周波数制御** | i.MX 7ULP Cortex-A7 (`SCG1` / `SMC1` / `PMC1`) | `/sys/devices/system/cpu/cpufreq` 最大 678 MHz（実験 720 MHz, 起動時自動設定可）([exword_cpufreq.c](kernel/drivers/exword_cpufreq.c)) |
 | **バッテリー / USB 電源** | `LPADC1` CH13 (`PTB12`, 単3×2本 アルカリ/Ni-MH) + `PTB19` VBUS | `/sys/class/power_supply/exword-{battery,usb}` ([exword_power.c](kernel/drivers/exword_power.c)) |
 | **オーディオ (ALSA)** | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` + `SEMA42_0 GATE0` M4 覚醒ロック | `hw:0,0` / スピーカー・イヤホン自動切替 / 16 段階音量 / MP3 再生 ([exword_audio.c](kernel/drivers/exword_audio.c)) |
+| **GUI デスクトップ (実験)** | Xorg (`modesetting` + `Glamor`) + `i3wm` + `i3bar` (リアルタイム FPS) | Vivante GC600 ハードウェア描画 (`glxgears` ~23 FPS / 2D 最大 100 FPS 追従) ([config/x11/](config/x11/)) |
 
 > **安全設計**: 内蔵 eMMC（`uSDHC1`）は Device Tree で意図的に無効化し、ATWINC1500 の内部 SPI フラッシュ（純正ファームウェア / Wi-Fi 認証情報）にも一切書き込みません。電源を入れ直せばいつでも純正の電子辞書としてそのまま起動します。
 
@@ -34,7 +37,8 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 |  128 MiB LPDDR (0x60000000..0x67FFFFFF), GIC-400 (0x40020000)     |
 |                                                                   |
 |  [A7 Domain]                                                      |
-|   - FlexBus CS0 (0xB0000000)  --> exword_fb / exword_lcdcon       |
+|   - FlexBus CS0 (0xB0000000)  --> exword_drm (card0/fb0) + lcdcon |
+|   - Vivante GPU (0x41800000)  --> etnaviv (GC600 3D + GC320 2D)   |
 |   - uSDHC0      (0x40370000)  --> mmcblk0 (FAT32 /boot + ext4 /)  |
 |   - USB0 OTG    (0x40330000)  --> g_serial (/dev/ttyGS0)          |
 |   - LPSPI2      (0x40290000)  --> exword_winc1500 (wlan0, FIRC)   |
@@ -42,6 +46,7 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 |                                                                   |
 |  [Cross-Domain -> M4 Domain Peripherals]                          |
 |   - RGPIO0/PCTL (0x4100F000)  --> exword_mukbd (M4 IRQ 抑止+走査) |
+|   - LPI2C1+PTB3 (0x41035000)  --> exword_touch (ROHM BU21029MUV)  |
 |   - LPADC1 CH13 (0x410AD000)  --> exword_power (電池残量+VBUS)    |
 |   - SAI0+eDMA0  (0x41037000)  --> exword_audio (ALSA + LPI2C3)    |
 |   - SEMA42_0    (0x4101B000)  --> GATE0 ロックで再生中 M4 STOP 抑止|
@@ -70,12 +75,16 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 │   │   └── imx7ulp-exword-dy890.dts
 │   └── drivers/
 │       ├── exword_lcdcon.c        # 起動直後用 FlexBus LCD テキストコンソール
-│       ├── exword_fb.c            # 864x480 RGB565 fbdev ドライバ + バックライト制御
+│       ├── exword_drm.c           # 864x480 FlexBus DRM/KMS (panel-mipi-dbi + 64x64 カーソル)
+│       ├── exword_fb.c            # レガシー fbdev ドライバ（参照用）
 │       ├── exword_mukbd.c         # 9x8 GPIO マトリクスキーボードドライバ
+│       ├── exword_touch.c         # ROHM BU21029MUV スタイラス・タッチスクリーン (LPI2C1)
 │       ├── exword_winc1500.c      # ATWINC1510 SPI Wi-Fi (Ethernet Bypass Mode)
-│       ├── exword_cpufreq.c       # Cortex-A7 動的周波数スケーリング
+│       ├── exword_cpufreq.c       # Cortex-A7 動的周波数スケーリング (起動時自動設定対応)
 │       ├── exword_power.c         # LPADC1 バッテリー監視 + USB VBUS 電源ドライバ
 │       └── exword_audio.c         # SAI0 + eDMA0 + LPI2C3 Codec 0x1A ALSA ドライバ
+├── config/
+│   └── x11/                       # Xorg (modesetting+Glamor) / i3wm / exword-status 設定一式
 ├── tools/
 │   ├── disasm.py                  # Capstone ARM32/Thumb-2 逆アセンブラ補助
 │   └── emmc_read.py               # eMMC イメージ (FAT16 / VA 変換) 解析補助
@@ -116,10 +125,14 @@ docker run --rm -v exword_linux_src:/build exword-arm-builder bash -c \
   "curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz | tar -xJ -C /build"
 
 # 3. ZIMAGE と EXWORD.DTB をビルド（2回目以降は約 10 秒）
-#    オプション: -e EXWORD_STOCK_HSRUN=1 (678.86MHz) / -e EXWORD_STOCK_HSRUN=720 (720MHz)
+#    オプション:
+#      -e EXWORD_STOCK_HSRUN=1   : 純正 HSRUN 678.86 MHz 有効化
+#      -e EXWORD_STOCK_HSRUN=720 : 実験 720 MHz 有効化
+#      -e EXWORD_BOOT_FREQ=720   : 起動時に自動で指定周波数へ切替（475 / 678 / 720 / max）
 mkdir -p linux_out
 docker run --rm \
   -e EXWORD_STOCK_HSRUN=720 \
+  -e EXWORD_BOOT_FREQ=720 \
   -v exword_linux_src:/build \
   -v "$PWD/kernel:/src_in:ro" \
   -v "$PWD/linux_out:/out" \
@@ -183,6 +196,33 @@ cat /sys/class/power_supply/exword-battery/{present,status,voltage_now,capacity,
 # Ni-MH (eneloop 等) を使う場合:
 echo nimh > /sys/class/power_supply/exword-battery/battery_type
 ```
+
+### 実験的 GUI（X11 + `i3wm` + Vivante 3D GPU + スタイラス）
+1. Alpine Linux 上で必要パッケージを導入：
+   ```sh
+   apk add xorg-server xinit xf86-input-evdev mesa-dri-gallium mesa-demos \
+           i3wm dmenu xterm xsetroot font-dejavu font-misc-misc
+   ```
+2. [config/x11/](config/x11/) の設定ファイルを配置：
+   - `10-exword.conf` → `/etc/X11/xorg.conf.d/10-exword.conf`
+   - `xserverrc` → `/root/.xserverrc` (`chmod +x`)
+   - `xinitrc` → `/root/.xinitrc` (`chmod +x`)
+   - `Xresources` → `/root/.Xresources`
+   - `i3.config` → `/root/.config/i3/config`
+   - `exword-status` → `/usr/local/bin/exword-status` (`chmod +x`)
+3. 実機コンソールから起動：
+   ```sh
+   startx -- vt1
+   ```
+
+| キー（Alt/Super 不要） | 動作 |
+| :--- | :--- |
+| `F1` / `F2` / `F3`（上段辞書キー） | ワークスペース 1〜3 切替（`Shift` 併用で移動） |
+| `F4` / `Shift+F4` | 分割⇔タブ切替 / フルスクリーン |
+| `F5` / `F6` | `xterm` 起動 / `dmenu_run` 起動 |
+| `Ctrl+Shift` + 矢印 / `h` / `v` | フォーカス移動 / 横分割 / 縦分割 |
+| `Ctrl+Shift+z` / `q` / `e` | リサイズモード / ウィンドウ終了 / X11 終了 |
+| スタイラス（750ms 長押し） | 左クリック・ドラッグ（長押しで右クリック） |
 
 ---
 

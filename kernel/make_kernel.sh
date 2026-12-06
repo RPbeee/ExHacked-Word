@@ -251,6 +251,25 @@ config FB_EXWORD
 KCONF
 fi
 
+cp /src_in/drivers/exword_drm.c "$SRC/drivers/gpu/drm/exword_drm.c"
+if ! grep -q "CONFIG_DRM_EXWORD" "$SRC/drivers/gpu/drm/Makefile"; then
+    sed -i '/etnaviv/i obj-$(CONFIG_DRM_EXWORD) += exword_drm.o' "$SRC/drivers/gpu/drm/Makefile"
+fi
+if ! grep -q "^config DRM_EXWORD$" "$SRC/drivers/gpu/drm/Kconfig"; then
+    cat >> "$SRC/drivers/gpu/drm/Kconfig" << 'KCONF'
+
+config DRM_EXWORD
+	bool "CASIO EX-word DY890 FlexBus MIPI-DBI DRM/KMS display"
+	depends on DRM && OF
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_FBDEV_EMULATION
+	help
+	  DRM/KMS display driver for CASIO EX-word DY890 864x480 FlexBus LCD
+	  with PRIME/kmsro integration for Vivante etnaviv GPU.
+KCONF
+fi
+
 cp /src_in/drivers/exword_mukbd.c "$SRC/drivers/input/keyboard/exword_mukbd.c"
 if ! grep -q "CONFIG_KEYBOARD_EXWORD_MU" "$SRC/drivers/input/keyboard/Makefile"; then
     echo "obj-\$(CONFIG_KEYBOARD_EXWORD_MU) += exword_mukbd.o" >> "$SRC/drivers/input/keyboard/Makefile"
@@ -263,6 +282,21 @@ config KEYBOARD_EXWORD_MU
 	depends on INPUT_KEYBOARD
 	help
 	  M4 MU_B keyboard/input driver for CASIO EX-word DY890.
+KCONF
+fi
+
+cp /src_in/drivers/exword_touch.c "$SRC/drivers/input/touchscreen/exword_touch.c"
+if ! grep -q "CONFIG_TOUCHSCREEN_EXWORD" "$SRC/drivers/input/touchscreen/Makefile"; then
+    echo "obj-\$(CONFIG_TOUCHSCREEN_EXWORD) += exword_touch.o" >> "$SRC/drivers/input/touchscreen/Makefile"
+fi
+if ! grep -q "^config TOUCHSCREEN_EXWORD$" "$SRC/drivers/input/touchscreen/Kconfig"; then
+    cat >> "$SRC/drivers/input/touchscreen/Kconfig" << 'KCONF'
+
+config TOUCHSCREEN_EXWORD
+	bool "CASIO EX-word DY890 ROHM BU21029MUV Touchscreen"
+	depends on INPUT_TOUCHSCREEN
+	help
+	  ROHM BU21029MUV resistive touchscreen driver on LPI2C1 for CASIO EX-word DY890.
 KCONF
 fi
 
@@ -396,6 +430,8 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable AEABI \
     --enable VFP \
     --enable NEON \
+    --disable HZ_100 \
+    --enable HZ_250 \
     --enable KERNEL_GZIP \
     --enable PRINTK \
     --enable PRINTK_TIME \
@@ -480,7 +516,15 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable SERIAL_FSL_LPUART_CONSOLE \
     --enable FB \
     --enable FB_DEVICE \
-    --enable FB_EXWORD \
+    --disable FB_EXWORD \
+    --enable DRM \
+    --enable DRM_FBDEV_EMULATION \
+    --enable DRM_EXWORD \
+    --enable DRM_ETNAVIV \
+    --disable DRM_ETNAVIV_THERMAL \
+    --enable CMA \
+    --enable DMA_CMA \
+    --set-val CMA_SIZE_MBYTES 24 \
     --enable FRAMEBUFFER_CONSOLE \
     --enable FONTS \
     --enable FONT_8x16 \
@@ -488,8 +532,10 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable LOGO_LINUX_CLUT224 \
     --enable INPUT \
     --enable INPUT_KEYBOARD \
+    --enable INPUT_TOUCHSCREEN \
     --enable INPUT_EVDEV \
     --enable KEYBOARD_EXWORD_MU \
+    --enable TOUCHSCREEN_EXWORD \
     --enable NET \
     --enable INET \
     --enable IPV6 \
@@ -534,7 +580,11 @@ for sym in \
     CONFIG_UNIX98_PTYS=y \
     CONFIG_EXT4_FS=y \
     CONFIG_FB=y \
-    CONFIG_FB_DEFERRED_IO=y \
+    CONFIG_HZ_250=y \
+    CONFIG_DRM=y \
+    CONFIG_DRM_FBDEV_EMULATION=y \
+    CONFIG_DRM_EXWORD=y \
+    CONFIG_DRM_ETNAVIV=y \
     CONFIG_FRAMEBUFFER_CONSOLE=y \
     CONFIG_LOGO_LINUX_CLUT224=y \
     CONFIG_USB_GADGET=y \
@@ -545,6 +595,7 @@ for sym in \
     CONFIG_USB_G_SERIAL=y \
     CONFIG_INPUT=y \
     CONFIG_KEYBOARD_EXWORD_MU=y \
+    CONFIG_TOUCHSCREEN_EXWORD=y \
     CONFIG_NET=y \
     CONFIG_INET=y \
     CONFIG_PACKET=y \
@@ -573,5 +624,29 @@ case "${EXWORD_STOCK_HSRUN:-0}" in
 esac
 if [[ "${EXWORD_STOCK_HSRUN:-0}" == 720 ]]; then
     fdtput "$OUT/EXWORD.DTB" /cpufreq casio,experimental-hsrun-720mhz
+fi
+if [[ -n "${EXWORD_BOOT_FREQ:-}" && "${EXWORD_BOOT_FREQ}" != "0" ]]; then
+    case "${EXWORD_BOOT_FREQ}" in
+        max|MAX)
+            BOOT_FREQ_KHZ=4294967295
+            ;;
+        720)
+            BOOT_FREQ_KHZ=720000
+            ;;
+        678|679)
+            BOOT_FREQ_KHZ=678857
+            ;;
+        475)
+            BOOT_FREQ_KHZ=475200
+            ;;
+        *)
+            if [[ "${EXWORD_BOOT_FREQ}" -lt 10000 ]]; then
+                BOOT_FREQ_KHZ=$((EXWORD_BOOT_FREQ * 1000))
+            else
+                BOOT_FREQ_KHZ="${EXWORD_BOOT_FREQ}"
+            fi
+            ;;
+    esac
+    fdtput -t u "$OUT/EXWORD.DTB" /cpufreq casio,boot-freq-khz "$BOOT_FREQ_KHZ"
 fi
 ls -lh "$OUT/ZIMAGE" "$OUT/EXWORD.DTB"

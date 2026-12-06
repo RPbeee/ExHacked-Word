@@ -1,0 +1,4 @@
+#!/bin/sh
+export MESA_GL_VERSION_OVERRIDE=2.1
+export ETNA_MESA_DEBUG=no_ts,linear_pe
+exec /usr/bin/Xorg "$@"

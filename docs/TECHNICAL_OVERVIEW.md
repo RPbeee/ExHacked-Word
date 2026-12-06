@@ -217,7 +217,39 @@ beq    normal_wait       ; GATE0 != 0 -> 通常 WAIT (SLEEPDEEP=0, M4クロッ�
 
 ---
 
-## 6. ビルド・再現方法の要点
+## 6. 実験的 GUI・ROHM スタイラス・Vivante 3D GPU (`etnaviv`)
+
+### 6.1 ROHM BU21029MUV タッチパネル (`exword_touch.c`)
+M4 ファームの `TouchTask`（`0x1ffdbfd6`）および A7 側の 2 点キャリブレーション処理（`0x6001e9cc`）を解析した結果、スタイラス入力の構成が完全に判明しました。
+
+- **コントローラ**: **ROHM BU21029MUV**（7-bit I2C アドレス `0x40`、8-bit `0x80`/`0x81`）
+- **バス**: M4 ドメイン **`LPI2C1` (`0x41035000`)**（`PTA24=SCL`, `PTA25=SDA`, `PCC0_LPI2C1=0x410260d4`）
+- **PENIRQ & M4 共存**: **`RGPIO0 PTB3`**（`0x4100f050` bit 3, Active-Low）。プローブ時に **`PCTLB_PCR3` (`0x4104000c`) を `0` へクリア**して M4 のタッチ割込を抑止することで、キーボード同様 M4 とのバス競合をゼロにしています。
+- **工場キャリブレーション自動読込**: M4 TCML の `0x1ffea3f4` には実機ごとの `{x_min, y_min, x_scale, y_scale}`（実測 `153, 222, 1005, 1930` → 864×480 領域＋右端 108px アイコン帯）が保持されています。`exword_touch.c` は起動時にこの構造体を自動読込し、`px = ((raw - min) * 256) / scale` で無調整のまま画面座標へ一致させます。
+
+### 6.2 内蔵 Vivante 3D/2D GPU の発見と `etnaviv` DRM 起動
+i.MX 7ULP の `PCC3_GPU3D` (`0x40b30140`) / `PCC3_GPU2D` (`0x40b30144`) を一時カーネルモジュールから有効化して MMIO を直接プローブしたところ、DY890 に搭載された SoC は GPU ヒューズがすべて有効な **`MCIMX7U5` 系** であることが判明しました。
+
+| コア | 物理アドレス | `CHIP_MODEL` | `CHIP_REV` | `PRODUCT_ID` | メインラインドライバ |
+|---|---|---|---|---|---|
+| **GPU3D** | `0x41800000` (IRQ 44) | `0x0600` (GC600 / GC7000NanoUltra) | `0x4653` | `0x00070005` | `CONFIG_DRM_ETNAVIV` + Mesa `etnaviv` |
+| **GPU2D** | `0x41880000` (IRQ 52) | `0x0320` (GC320) | `0x5341` | `0x00003202` | `CONFIG_DRM_ETNAVIV` |
+
+DTB に両ノード（親クロック `NIC1_DIV`）と 24 MiB CMA を追加しただけで `/dev/dri/renderD128` が認識され、Mesa 26.3 (`mesa-dri-gallium`) にて **OpenGL 2.0 / OpenGL ES 2.0 ハードウェアアクセラレーション**がそのまま稼働しました。
+
+### 6.3 FlexBus DRM/KMS (`exword_drm.c`) と Xorg `Glamor` の最適化
+X11 (`i3wm`) から Vivante GC600 を直接使うため、従来の `exword_fb.c` を発展させた DRM/KMS ドライバ [exword_drm.c](../kernel/drivers/exword_drm.c) を実装しました。
+
+- **Mesa `kmsro` 自動連携**: DRM ドライバ名を上流互換の **`panel-mipi-dbi`** とすることで、Mesa 側を一切改造せずに `/dev/dri/card0`（FlexBus 表示）と `/dev/dri/renderD128`（Vivante GPU）が PRIME 経由で自動結合されます（`/dev/fb0` コンソール＋Tux ロゴも `drm_fbdev_dma_setup(drm, 16)` で維持）。
+- **64×64 ARGB8888 カーソルプレーン & バースト転送**: `DRM_PLANE_TYPE_CURSOR` を独立プレーンとしてカーネル側で合成し、プライマリ面は L1 キャッシュ `rowbuf` への `memcpy()` バースト読み出し（非キャッシュ Write-Combining CMA メモリの 1-word 読み律速を解消）＋ X/Y 差分矩形 `writesl()` 転送を実装しました。
+- **遭遇した主なデバッグ事例**:
+  1. **ARMv7 `atomic64_t` アライメントパニック**: `framebuffer_alloc()` が確保する `info->par` は 4 バイト境界のため、64-bit アトミック命令（`ldrexd`/`strexd`）が最初の 1 フレーム目で Alignment Fault を発生。32-bit `atomic_t` へ修正。
+  2. **`Glamor` の GLES 2.0 フォールバックと `i3bar` 文字欠け**: Vivante GC600 は標準で OpenGL 2.0 通知のため `Glamor` が GLES 2.0 へ落ちて `depth 8` FBO 未対応となり Pango/Cairo の `A8` 文字が消失。`~/.xserverrc` で `MESA_GL_VERSION_OVERRIDE=2.1` を指定し、`i3bar` を X11 コアのビットマップフォントに変更して解決。
+  3. **タイル→リニア Resolve 遅延による残像**: `ETNA_MESA_DEBUG=no_ts,flush_all` で残像は消えるが描画ごとに同期フラッシュして 9 FPS へ低下。代わりに **`ETNA_MESA_DEBUG=no_ts,linear_pe`**（Pixel Engine 直接リニア出力＋Tile Status 無効化）としたところ、**残像ゼロ・`glxgears` ~23 FPS・スタイラス追従最大 100 FPS** を両立できました。
+
+---
+
+## 7. ビルド・再現方法の要点
 
 詳細はリポジトリの `README.md` にまとめています。
 
@@ -227,13 +259,13 @@ beq    normal_wait       ; GATE0 != 0 -> 通常 WAIT (SLEEPDEEP=0, M4クロッ�
    make boot.bin
    make exupdate FIRMWARE=../DATAOUT.BIN OUT=../EXUPDATE.bin
    ```
-2. **Linux 6.12 + 720 MHz 対応 DTB のビルド（Docker）**:
+2. **Linux 6.12 + 720 MHz 自動起動 DTB のビルド（Docker）**:
    ```sh
    docker build -t exword-arm-builder -f kernel/Dockerfile.builder kernel
    docker volume create exword_linux_src
    docker run --rm -v exword_linux_src:/build exword-arm-builder bash -c \
      "curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz | tar -xJ -C /build"
-   docker run --rm -e EXWORD_STOCK_HSRUN=720 \
+   docker run --rm -e EXWORD_STOCK_HSRUN=720 -e EXWORD_BOOT_FREQ=720 \
      -v exword_linux_src:/build -v "$PWD/kernel:/src_in:ro" -v "$PWD/linux_out:/out" \
      exword-arm-builder bash /src_in/make_kernel.sh
    ```
