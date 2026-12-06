@@ -455,6 +455,13 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable FANOTIFY \
     --enable SWAP \
     --enable SECCOMP \
+    --enable SECCOMP_FILTER \
+    --enable NAMESPACES \
+    --enable UTS_NS \
+    --enable IPC_NS \
+    --enable USER_NS \
+    --enable PID_NS \
+    --enable NET_NS \
     --enable FHANDLE \
     --enable ADVISE_SYSCALLS \
     --enable MEMBARRIER \
@@ -577,6 +584,9 @@ for sym in \
     CONFIG_EPOLL=y \
     CONFIG_SHMEM=y \
     CONFIG_SWAP=y \
+    CONFIG_NAMESPACES=y \
+    CONFIG_USER_NS=y \
+    CONFIG_SECCOMP_FILTER=y \
     CONFIG_UNIX98_PTYS=y \
     CONFIG_EXT4_FS=y \
     CONFIG_FB=y \
