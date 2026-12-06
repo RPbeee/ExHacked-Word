@@ -93,7 +93,7 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 
 ### 1. ブートローダ (`EXUPDATE.bin`) のビルド
 
-本リポジトリにはカシオ純正ファームウェアおよび AES 鍵は含まれていません。ご自身の端末からダンプしたファームウェアイメージ（`dataout.img`）を指定すると、`pack_exupdate.py` が必要な鍵/IV を自動抽出して `EXUPDATE.bin` を生成します。
+本リポジトリにはカシオ純正ファームウェアおよび AES 鍵は含まれていません。ご自身の端末からダンプしたファームウェアイメージ（`DATAOUT.BIN`）を指定すると、`pack_exupdate.py` が必要な鍵/IV を自動抽出して `EXUPDATE.bin` を生成します。
 
 ```sh
 cd bootloader
