@@ -84,7 +84,7 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 │       ├── exword_power.c         # LPADC1 バッテリー監視 + USB VBUS 電源ドライバ
 │       └── exword_audio.c         # SAI0 + eDMA0 + LPI2C3 Codec 0x1A ALSA ドライバ
 ├── config/
-│   └── x11/                       # Xorg (modesetting+Glamor) / i3wm / exword-status / glycin_fix.c 一式
+│   └── x11/                       # Xorg (modesetting+Glamor) / i3wm / mpv.conf / exword-status / glycin_fix.c 一式
 ├── tools/
 │   ├── disasm.py                  # Capstone ARM32/Thumb-2 逆アセンブラ補助
 │   └── emmc_read.py               # eMMC イメージ (FAT16 / VA 変換) 解析補助
@@ -220,7 +220,9 @@ echo nimh > /sys/class/power_supply/exword-battery/battery_type
    - `xinitrc` → `/root/.xinitrc` (`chmod +x`)
    - `Xresources` → `/root/.Xresources`
    - `i3.config` → `/root/.config/i3/config`
+   - `mpv.conf` → `/root/.config/mpv/mpv.conf`（Vivante GC600 `vo=gpu` + 128 MiB 向け省メモリ設定）
    - `exword-status` → `/usr/local/bin/exword-status` (`chmod +x`)
+   - （メモリ不足対策）カーネルは `CONFIG_ZRAM`（LZ4）を有効化済みで、`rcS` 起動時に **microSD 書き込みゼロの 96 MiB 圧縮 RAM スワップ (`/dev/zram0`)** を自動有効化します。
    - （GTK3 / `deadbeef` 等の `glycin` 128 MiB メモリ上限対策）`glycin_fix.c` をコンパイルして `/usr/local/lib/libglycin_fix.so` へ配置：
      ```sh
      gcc -shared -fPIC -O2 config/x11/glycin_fix.c -o /usr/local/lib/libglycin_fix.so -ldl

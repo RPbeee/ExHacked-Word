@@ -467,6 +467,11 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable INOTIFY_USER \
     --enable FANOTIFY \
     --enable SWAP \
+    --enable BLK_DEV \
+    --enable ZSMALLOC \
+    --enable ZRAM \
+    --enable ZRAM_BACKEND_LZ4 \
+    --enable ZRAM_DEF_COMP_LZ4 \
     --enable FHANDLE \
     --enable ADVISE_SYSCALLS \
     --enable MEMBARRIER \
@@ -616,6 +621,8 @@ REQUIRED_SYMS=(
     CONFIG_EPOLL=y
     CONFIG_SHMEM=y
     CONFIG_SWAP=y
+    CONFIG_ZRAM=y
+    CONFIG_ZRAM_DEF_COMP_LZ4=y
     CONFIG_UNIX98_PTYS=y
     CONFIG_EXT4_FS=y
     CONFIG_FB=y

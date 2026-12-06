@@ -225,8 +225,17 @@ mount -t tmpfs -o size=32M tmpfs /tmp 2>/dev/null || true
 mount -o remount,rw / 2>/dev/null || true
 mount -t vfat -o noatime /dev/mmcblk0p1 /boot 2>/dev/null || true
 
-# Enable swapfile if created later
-[ -f /swapfile ] && swapon /swapfile 2>/dev/null || true
+# Enable compressed RAM swap (zram0, LZ4, zero microSD wear)
+if [ -b /dev/zram0 ] && [ -d /sys/block/zram0 ]; then
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo 96M > /sys/block/zram0/disksize 2>/dev/null || true
+    mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
+    echo 0  > /proc/sys/vm/page-cluster 2>/dev/null || true
+    echo 60 > /proc/sys/vm/swappiness   2>/dev/null || true
+fi
+
+# Enable disk swapfile as lower-priority fallback if created manually
+[ -f /swapfile ] && swapon -p 10 /swapfile 2>/dev/null || true
 
 hostname -F /etc/hostname 2>/dev/null || hostname exword-dy890
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
@@ -407,7 +416,7 @@ sed -i 's|^#\(.*/community\)|\1|' "$MNT/etc/apk/repositories" 2>/dev/null || tru
 GUI_PREINSTALLED=0
 if [ "$GUI_MODE" = "1" ]; then
     echo "[5/6] Deploying GUI configs (Xorg + Vivante Glamor + i3wm + GTK3 fix)..."
-    mkdir -p "$MNT/etc/X11/xorg.conf.d" "$MNT/root/.config/i3" \
+    mkdir -p "$MNT/etc/X11/xorg.conf.d" "$MNT/root/.config/i3" "$MNT/root/.config/mpv" \
              "$MNT/usr/local/lib" "$MNT/usr/local/src"
 
     cp "$X11_DIR/10-exword.conf" "$MNT/etc/X11/xorg.conf.d/10-exword.conf"
@@ -415,6 +424,7 @@ if [ "$GUI_MODE" = "1" ]; then
     cp "$X11_DIR/xinitrc"        "$MNT/root/.xinitrc"
     cp "$X11_DIR/Xresources"     "$MNT/root/.Xresources"
     cp "$X11_DIR/i3.config"      "$MNT/root/.config/i3/config"
+    cp "$X11_DIR/mpv.conf"       "$MNT/root/.config/mpv/mpv.conf"
     cp "$X11_DIR/exword-status"  "$MNT/usr/local/bin/exword-status"
     cp "$X11_DIR/glycin_fix.c"   "$MNT/usr/local/src/glycin_fix.c"
 
