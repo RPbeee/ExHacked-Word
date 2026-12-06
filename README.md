@@ -80,12 +80,15 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 │   ├── disasm.py                  # Capstone ARM32/Thumb-2 逆アセンブラ補助
 │   └── emmc_read.py               # eMMC イメージ (FAT16 / VA 変換) 解析補助
 └── docs/
+    ├── TECHNICAL_OVERVIEW.md      # ブート〜全ドライバ・M4 共存・デバッグ記録の技術総説
     ├── HARDWARE.md                # 実測＋解析済みハードウェア・レジスタ・ピンマップ総覧
     ├── DRIVERS.md                 # 各カスタム Linux ドライバ設計と解析メモ
     ├── EXECUTE_SECURE_ADDIN.md    # EXUPDATE.bin ローダ (`sub_60039540`) 仕様解析
     ├── BRINGUP.md                 # 初回コード実行から Linux 6.12 完動までの記録
-    └── images/                    # 実機動作写真 (SUCCESS / KEYBOARD / DUMP)
+    └── images/                    # 実機動作写真 (SUCCESS / KEYBOARD / DUMP / KERNELPANIC)
 ```
+
+詳しくは技術総説ドキュメント [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md) を参照してください。
 
 ---
 

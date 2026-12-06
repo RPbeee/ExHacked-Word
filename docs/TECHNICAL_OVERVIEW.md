@@ -1,0 +1,249 @@
+# CASIO EX-word DY890 (i.MX 7ULP) へのメインライン Linux 6.12 移植と全ペリフェラル解析・ドライバ実装
+
+対象実機: **CASIO EX-word DY890**（NXP i.MX 7ULP: Cortex-A7 + Cortex-M4, LPDDR 128 MiB）  
+リポジトリ: **ExHacked-Word** — https://github.com/RPbeee/ExHacked-Word
+
+本記事は、CASIO EX-word DY890 上で内蔵 eMMC を一切改変せず（microSD 起動・完全非破壊）、**メインライン Linux 6.12 LTS + 永続 Alpine Linux (`armv7`)** を動作させ、LCD・物理キーボード・USB Gadget・Wi-Fi・CPUFreq・バッテリー/USB 電源監視・ALSA オーディオまで一通り実機稼働させた際の**ハードウェア解析結果・ドライバ設計・主な技術的障壁と解決策**をまとめた技術メモです。
+
+---
+
+## 1. システム構成と A7 / M4 ヘテロ共存アーキテクチャ
+
+NXP i.MX 7ULP は **Cortex-A7（メイン）** と **Cortex-M4（リアルタイム / 電源管理）** の 2 ドメイン構成をとっています。本移植では起動済みの純正 Cortex-M4 ファームウェア（FreeRTOS）を停止させず、A7 側のメインライン Linux 6.12 から一部 M4 ドメインペリフェラルを跨いで制御する構成を採用しました。
+
+```text
++------------------------------------------------------------------------+
+|  NXP i.MX 7ULP (CASIO EX-word DY890)                                   |
+|  DRAM: 128 MiB LPDDR on CS0 (0x60000000..0x67FFFFFF)                   |
+|                                                                        |
+|  [Cortex-A7 Domain : Mainline Linux 6.12 LTS + Alpine Linux (armv7)]   |
+|   - GIC-400      0x40020000 (GICD 0x40021000 / GICC 0x40022000)        |
+|   - FlexBus CS0  0xB0000000 -> exword_lcdcon / exword_fb (864x480)     |
+|   - uSDHC0       0x40370000 -> microSD (FAT32 /boot + ext4 rootfs)     |
+|   - uSDHC1       0x40380000 -> 内蔵 eMMC (DTB で意図的に disabled)      |
+|   - USB0 OTG     0x40330000 -> ci_hdrc_imx + g_serial (/dev/ttyGS0)    |
+|   - LPSPI2       0x40290000 -> exword_winc1500 (FIRC_BUS_CLK 48MHz)    |
+|   - SCG1 / SMC1  0x403E0000 -> exword_cpufreq (475 / 678 / 720 MHz)    |
+|                                                                        |
+|  [Cross-Domain Access -> M4 Domain (純正 M4 RTOS 稼働中)]               |
+|   - RGPIO0/PCTL  0x4100F000 / 0x4103F000 -> exword_mukbd (9x8 matrix)  |
+|   - LPADC1 CH13  0x410AD000              -> exword_power (電池+VBUS)   |
+|   - LPI2C3       0x41035000              -> PMIC 0x4B / Codec 0x1A     |
+|   - SAI0 + eDMA0 0x41037000 / 0x41008000 -> exword_audio (ALSA PCM)    |
+|   - SEMA42_0     0x4101B000              -> GATE0 ロックで M4 STOP抑止  |
++------------------------------------------------------------------------+
+```
+
+### ファームウェアダンプ (`DATAOUT.BIN`) のアドレス対応
+解析時の仮想アドレス（VA）と eMMC ダンプ内ファイルオフセットの対応は以下の通りです。
+
+- **A7 ファーム (ARM32 + Thumb-2 混在)**: `file_off = VA - 0x60000000 + 0x01090200`（IVT `@0x0127a998`, `csf=0` = HAB 署名なし）
+- **M4 ファーム (Thumb-2)**: `file_off = VA - 0x1ffd0000 + 0x01141490`
+
+---
+
+## 2. ブートチェーン解析と常設 Linux ブートローダ
+
+### 2.1 `EXECUTE SECURE ADDIN` (`sub_60039540`) のロード仕様
+`DEVELOPER MENU` の `EXECUTE SECURE ADDIN` は microSD 直下の `\crd0\EXUPDATE.bin` を読み込むローダ（`VA 0x60039540`）を呼び出します。静的解析と実機検証の結果、非対称暗号署名は無く、以下のフォーマットおよび i.MX 7ULP LTC ハードウェア AES-128-CBC（`0x4102A000`, `LTC_CTL=0x00F30001` = 標準 NIST バイト順）による復号・チェックサム検査のみで構成されていました。
+
+```text
++0x00000000 ┌───────────────────────────────────────────────┐
+            │ Block A (0x80B, 平文)                          │ +0x40: 機種ID ("DY890\0\0\0")
+            │                                               │ +0x48: count (u16 > dev_idx)
+            │                                               │ +0x4A/+0x4E: ヘッダ checksum
+            │                                               │ +0x4C: 復号後本体 checksum (uxth)
++0x00000080 ├───────────────────────────────────────────────┤ ─┐
+            │ Block B (0x80B)                               │  │ Open #3 (r2=3, AES-128-CBC)
+            │   +0x00: "CASIO DY3xx ADDIN MODULE FOR        │  │ Key @0x60148f64 / IV @0x60148f54
+            │           RELEASE ROM\0" (41B)                │  │ 16B 倍数必須
+            │   +0x30: load / +0x34: size / +0x38: entry    │  │ 復号後 load(0x63700000) へ展開
++0x00000100 │ ARM32 コード本体 + 16B 整列パディング          │  │
+            ├───────────────────────────────────────────────┤ ─┘
+            │ パディング (0xFF) ※ 0x0013FFF0..F が Open#2 IV │
++0x00140000 ├───────────────────────────────────────────────┤
+            │ 第2ヘッダ (0x200B, Open #2 r2=1 AES-128-CBC)  │ Key @0x60148f44, IV = file[0x13FFF0:0x140000]
+            │   +0x10: 機種ID / +0x44: count                │
++0x00140200 ├───────────────────────────────────────────────┤
+            │ パディング (最小ファイルサイズ 0x02800100)     │
++0x02800100 └───────────────────────────────────────────────┘
+```
+
+ローダは検証通過後、`0x600149a8` → `0x60014bf0(0x63700000, 0x03a00000, 1)` で `0x63700000..0x67100000` (58 MiB) を 1:1 RWX マップし、本体を展開・D-cache clean・割込禁止（`loc_cpu`）・LCD 電源 OFF（`0x60015d38`）を実行してから `blx entry(0, 0, 0)` へ遷移します。
+
+> 公開リポジトリの `bootloader/pack_exupdate.py` にはファームウェア由来の鍵バイト列を含めず、`--firmware DATAOUT.BIN` で手元のダンプから VA `0x60148f34..0x60148f74` を自動抽出する設計にしています。
+
+### 2.2 ベアメタル実機プローブ (`dumper.c`) による前提条件の確定
+Linux ブート前に `dumper.c` を `0x63700080` から実行し、ランタイム状態を実測しました。
+
+![実機レジスタ・メモリダンプ (dumper v1)](images/DUMP.jpg)
+![GIC-400・RAM バンク境界検証 (dumper v3)](images/DUMP2.jpg)
+
+| 項目 | 実測値 | Linux 起動における意味 |
+|---|---|---|
+| `MIDR` / `MPIDR` | `0x410FC075` / `0x80000F00` | シングルコア Cortex-A7 r0p5 |
+| `CPSR` / `SCR` | `0x8000019F` (SYS) / `0x00000000` (`NS=0`) | **フル Secure モード**。起動直前に `cpsid if, #0x13` (SVC) へ切替 |
+| `SCTLR` | `0x00C5187D` | MMU / D-Cache / I-Cache 有効 → 起動前に全レベル clean+invalidate & 無効化 |
+| `CBAR` | `0x40020000` | **ARM GIC-400**（`GICD=0x40021000`, `GICC=0x40022000`, 160 IRQ） |
+| `CNTFRQ` | **`0x00000000`（未設定）** | `CNTPCT` は 1 MHz（i.MX 7ULP `SYSCTR`）で動作中。ブートローダから `CNTFRQ = 1000000` の書込が必須 |
+| `WDOG1` (`0x403D0000`) | `CS=0x00000520` (`EN=0`) | A7 ウォッチドッグ無効 |
+| 物理 RAM (`MMDC`) | CS0 `0x60..0x67` OK / `0x68..` は折り返し / `0x80:` でハング | **実実装 RAM は CS0 単独 128 MiB (`0x60000000..0x67FFFFFF`) で確定** |
+
+### 2.3 常設 Linux ブートローダ (`bootloader/boot.c`)
+上記の前提をもとに、以下をベアメタルで完結させる常設ブートローダ `boot.c`（リンク基底 `0x63700080`）を実装しました。
+
+1. `EXECUTE SECURE ADDIN` が消灯した LCD の電源・リセット・初期化表 (`0x6015f48c`)・最大輝度を復帰（Linux へ点灯状態のまま引き渡し）。
+2. `PTD6` (`RGPIO2` bit6 HIGH) で microSD 電源を投入し、`PTD1/2/7..10` を ALT8、`PCC2_USDHC0` を有効化。
+3. 割込・DMA なしのポーリング `uSDHC0` (`0x40370000`) ドライバで FAT32 ルートから `ZIMAGE` → `0x61000000`、`EXWORD.DTB` → `0x63000000` へロード。
+4. Secure モードで `CNTFRQ = 1000000` を設定し、L1/L2 D-Cache clean+invalidate・I-Cache invalidate・MMU/Cache 無効化・SVC モード切替を行って `zImage(r0=0, r1=0xFFFFFFFF, r2=0x63000000)` へジャンプ。
+
+---
+
+## 3. メインライン Linux 6.12 の起動とカーネル側パッチ
+
+![初回 Linux 6.12 起動時のカーネルパニック](images/KERNELPANIC.jpg)
+![フレームバッファコンソール・Tux ロゴ表示での起動成功](images/SUCCESS.jpg)
+
+### 3.1 カーネル側で必要だった 2 つの修正 (`kernel/make_kernel.sh`)
+1. **`drivers/usb/phy/phy-mxs-usb.c` の initcall 順序バグ**:
+   - Linux 6.12 で built-in (`CONFIG_USB_MXS_PHY=y`) にすると、`postcore_initcall(mxs_phy_module_init)` が `regulator_dummy_init()`（`subsys_initcall`）より先に実行され、`devm_regulator_get("phy-3p0")` 内で NULL ポインタ参照パニックを起こす。
+   - `device_initcall(mxs_phy_module_init)` へ変更することで解消。
+2. **`drivers/clk/imx/clk-pllv4.c` のロック失敗時リカバリ**:
+   - `clk_pllv4_prepare()` がロックタイムアウトした場合に `PLL_EN` を戻さずに返ると CPUFreq 側のフォールバックが破綻するため、失敗時に元のレジスタ状態へ戻すパッチを適用。
+
+### 3.2 Device Tree (`kernel/dts/imx7ulp-exword-dy890.dts`) の要点
+- `memory@60000000`: `<0x60000000 0x08000000>`（128 MiB）
+- `usdhc0`: `vmmc-supply = <&reg_vsd_3v3>`（`gpio_ptd 6 GPIO_ACTIVE_HIGH`, `regulator-boot-on`）、`broken-cd`、`no-1-8-v`、`assigned-clock-parents = <&scg1 IMX7ULP_CLK_APLL_PFD1>`
+- `usdhc1`（内蔵 eMMC）: 意図的に無効化（純正 eMMC 保護）
+- `usbotg1`: `dr_mode = "peripheral"`（`CONFIG_USB_G_SERIAL=y` で `/dev/ttyGS0` CDC-ACM シェル）
+- 起動フロー: 最小 BusyBox initramfs が `/dev/mmcblk0p2` (ext4) の存在を確認し、`/sbin/init` があれば **Alpine Linux (`armv7`) へ自動 `switch_root`**、無ければ initramfs シェルへフォールバック。
+
+---
+
+## 4. カスタムドライバ群のハードウェア仕様と実装
+
+### 4.1 ディスプレイ (`exword_lcdcon.c` / `exword_fb.c`)
+純正ファームの静的解析では `eLCDIF` (`0x40250000`) への参照も散見されましたが、実機を駆動していたのは **FlexBus CS0 (`0xB0000000`) 接続の MIPI-DBI コマンドモード液晶（Himax HX8398 系, 864×480 RGB565）** でした。
+
+| 信号 / ポート | レジスタ / ビット | 用途 |
+|---|---|---|
+| FlexBus データ/コマンド | `0xB0000000` | コマンド/引数は `writew`、RGB565 ピクセルは `writel`（2px/word） |
+| D/C 切替 | `RGPIO1` (`0x400F0004/08`) bit16 | `0` = CMD, `1` = DATA |
+| RESET | `RGPIO1` (`0x400F0004/08`) bit19 | LOW 10ms → HIGH 670ms |
+| LCD 電源 | `RGPIO4` (`0x400F00C4/C8`) bit18 | 起動時 2ms 間隔 10 回トグル後 HIGH 維持 |
+| TE (Tearing Effect) | `0x400F00D0` bit9 | フレーム同期入力 |
+| バックライト | `cmd 0x51` + `0x400F00C4/C8` bit4 + `0x4100F044/48` bit11 | 6 段階輝度制御（Lv6: `0x51=0xC6`） |
+
+パネル初期化表 `0x6015f48c` 末尾で **`MADCTL (0x36) = 0x60`**（横向き 864×480）が設定されるため、純正のような 90 度転置転送は不要で、`CASET(0..863)` / `PASET(0..479)` へリニアに RGB565 を書き込めます。Linux では起動直後用の `exword_lcdcon.c` から `fb_deferred_io` ベースの `exword_fb.c` (`/dev/fb0`) へ引き継ぎます。
+
+### 4.2 物理キーボード (`exword_mukbd.c`)
+
+![物理キーボードによるコンソール入力](images/KEYBOARD.jpg)
+
+物理 48 キーは M4 ドメインの `RGPIO0` (`0x4100F000`) 9 行 × 8 列マトリクスに配線されています。Linux 稼働中に M4 側のキー割込が発火すると M4 ファームウェアが異常を検知してハードウェアリセットを引き起こすため、以下の方式を採用しました。
+
+1. `probe()` 時に M4 自身の割込抑止手順（`0x1ffdb5d4`）と同じく `PCTLA` (`0x4103F000`) / `PCTLB` (`0x41040000`) の列ピン割込を無効化。
+2. `IOMUXC0` (`0x4103D000`) + `RGPIO0` 経由で 9 本の行ピンを順次駆動し、8 本の列ピン（`PTB6`, `PTA3`, `PTA13`, `PTA14`, `PTA18`, `PTA19`, `PTA23`, `PTA31`）を 15ms 周期でポーリング走査（2 サンプルデバウンス）。
+3. M4 ファーム `@0x1ffd0e14` から抽出した 9×8 キーコード表へマッピングし、全キー同時押し（`Shift` / `Ctrl` / `Fn` 数字・記号レイヤ）に対応。
+
+### 4.3 Wi-Fi (`exword_winc1500.c`) と CPUFreq (`exword_cpufreq.c`) のクロック独立化
+
+#### ATWINC1510-MR210PB の駆動
+- **チップ**: `ATWINC1510-MR210PB`（`chip_id = 0x001003a0`, `rf_rev = 0x1`, 内蔵 FW `19.6.7`）
+- **電源・制御**: `LPI2C3` (`0x41035000`) PMIC スレーブ `0x4B` reg `0x1B = 0xEA`、`PTF6` (`RGPIO1` bit6) / `PTA0` (`RGPIO0` bit0) で電源・リセット制御、`PTF0` (`RGPIO1` bit0) Active-Low IRQN。
+- **モード**: 純正内蔵 FW の **Ethernet Bypass Mode** をそのまま利用し、内蔵 SPI フラッシュ（FW およびカシオ側 Wi-Fi 設定）には一切書き込まず標準 `net_device` (`wlan0`) を提供。CRC7 初期シード `0x7F` および起動マジック値は純正 `0x601c4dbc..0x601c4e40` に一致させています。
+
+#### CPUFreq と LPSPI2 クロック独立化
+- `exword_cpufreq.c` は `SCG1` / `SMC1` / `PMC1` を制御し、通常 RUN モード最大 **475.2 MHz**、DTB フラグ `casio,experimental-stock-hsrun` で純正 HSRUN **678.86 MHz**、`casio,experimental-hsrun-720mhz` で **720 MHz** 動作に対応します（ビルド時に `-e EXWORD_STOCK_HSRUN=720` で DTB へ付与）。
+- 純正の `LPSPI2` (`0x40290000`, `PTF8/9/10` ALT3 + `PTF5` CS) は `PCC2_LPSPI2` (`0x403F00A4`) の親クロックが `nic1_bus_clk` (`PCS=5`) になっていたため、CPUFreq 切替時に SPI クロックが変動して Wi-Fi が不安定化していました。
+- Linux ドライバでは `PCC2_LPSPI2` を固定 48 MHz の **`FIRC_BUS_CLK` (`PCS=3`, SCK = 8 MHz)** へ切り替え、`LPSPI_SR.MBF` 完了待ちと CS セットアップ/ホールドマージンを入れることで、CPUFreq から完全に独立させました。
+
+### 4.4 バッテリー・USB 電源監視 (`exword_power.c`)
+- **バッテリー ADC**: M4 ドメイン `LPADC1` (`0x410AD000`)、`PCC1_ADC1` (`0x410B20B4`) = `0x41000000` (SOSC 24 MHz)、入力ピン `PTB12` (`IOMUXC0 +0xB0 = 0`, CH13)。
+- **サンプリング式（純正完全一致）**: `CFG=0x80000010`, `TCTRL0=0x01000000`, `CMDL1=0x0000200D`, `CMDH1=0x00020200` で 3 サンプル連続取得し、最小値を捨てて上位 2 サンプルの平均を `>> 2` することで 10-bit ADC 値（`0..1023`, `VREF = 3.300 V`）を得ます。
+- **判定・カーブ**:
+  - 電池未装着: `adc10 < 286` (`0x11E`, 約 0.92V)
+  - 純正しきい値 (`0x60163504`): アルカリ `598 / 640 / 726`、Ni-MH `598 / 655 / 703`（`battery_type` sysfs で切替可）
+  - USB VBUS 検出: `RGPIO0 PTB19` (`0x4100F050` bit19: `1` = USB 給電中, `0` = 電池駆動)
+- 標準の `/sys/class/power_supply/exword-battery` と `/sys/class/power_supply/exword-usb` として公開しています。
+
+---
+
+## 5. ALSA オーディオ (`exword_audio.c`) と M4 ディープスリープの罠
+
+オーディオ系は M4 ファームウェア（`0x01141490`）の逆アセンブルから以下の構成を特定しました。
+
+| ブロック | アドレス / 設定 | 詳細 |
+|---|---|---|
+| クロック | `SCG0_APLL` (`0x41027500`) → `PCC0_SAI0` (`0x410260DC`) | M4 ロック済み 24.576 MHz (`APLLCFG=0x19140000`, `PFD0=18`) ÷ 2 = **12.288 MHz MCLK** (`0x44000001`) |
+| `SAI0` | `0x41037000` (`PTA1/5/6/7/10/12` ALT7) | Left-Justified 16-bit (`S16_LE`), 32-bit スロット, `TCR4=0x10011F11`, `TCR5=0x1F1F0F00`, 16/24/32/48 kHz, 1/2 ch |
+| `eDMA0` / `DMAMUX0` | `0x41008000` / `0x41020000` | `DMAMUX0 CH0 = 0x8000002C` (src 44 = SAI0 TX), TCD0 循環バッファ (`SLAST = -buf_bytes`, `DREQ=0`) |
+| Codec | `LPI2C3` (`0x41035000`), 7-bit addr **`0x1A`** | ページ切替 `0x1D` (Page 0/1/2), 奇数レジスタ空間, 16 段階音量テーブル (`0x1ffe3a20` / `0x1ffe3a50`) |
+| 電源・ジャック | `PTD0` (Codec EN+100ms), `PTA8` (Amp EN), `PTB13` (HP 検出) | `PTB13 == 1` でイヤホン、`0` でスピーカー（500ms 監視で自動切替） |
+
+### 実機デバッグで踏んだ 2 つの致命的バグと切り分け
+
+初期実装では `/dev/zero` 再生は完全無音であるにもかかわらず、サイン波を流すと激しい歪みノイズになる問題が発生しました。段階的な切り分けにより、**2 つの独立した原因**を特定しました。
+
+#### 原因 1: `IOMUXC0` パッド制御ビットの残留（`PTA1` = プルダウン入力）
+- M4 起動時（`0x1ffdf690`）および音声停止時（`0x1ffe4c3a`）に、`PTA1 (I2S0_MCLK)` は **`0x00010102`**（`IBE=1, PE=1, PS=0` = 入力バッファ有効＋プルダウン）、`PTA5/6/7` は **`0x00020100`**（`OBE=1`）に設定されていました。
+- 一方、M4 音声開始処理（`0x1ffe49be`）はパッド制御ビットを全クリアして **`0x00000700`**（ALT7 のみ）を書き込んでいました。
+- ドライバ側が MUX ビット `[11:8]` のみ RMW していたため `PTA1` に `0x00010702` が残留していたのを `0x00000700` 全書換に修正したところ、**CPU から `SAI0_TDR0` へ直接書き込むテストでは 16 kHz / 48 kHz とも完全にクリーンな音が出力される**ようになりました。
+
+#### 原因 2: M4 `VLPS/STOP` ディープスリープによるクロック停止（`SEMA42_0 GATE0`）
+CPU 直送は正常、さらに `eDMA0` の DDR→DDR コピー自己診断も 100% ビット一致したにもかかわらず、`eDMA0` → `SAI0_TDR0` 再生だけノイズが残りました。そこで 16 kHz mono 条件で経過時間ごとの実転送サンプル数を計測した結果が以下です。
+
+| 方式 | 経過時間 | 実転送サンプル数 | 理論値 | 備考 |
+|---|---|---|---|---|
+| CPU 直送 (`udelay` ポーリング) | `199,411 us` | `3,200` | `3,200` (100%) | 誤差 0.3% で厳密に 16,000 Hz |
+| `eDMA0` (`msleep` 待機中) | `288,762 us` | **`470`** | `4,620` (**10.2%**) | `TFR0` は `WFP - RFP = 9..10`、`FEF=0`（アンダーランなし） |
+
+FIFO アンダーラン無しで実効レートだけが約 1/10 に落ちる現象を M4 ファーム側で追跡したところ、`IdleTask`（`0x1ffda066` → `0x1ffd54a4`）に以下の分岐を発見しました。
+
+```asm
+; M4 0x1ffd54a4: can_enter_deep_sleep()
+ldr.w  r0, =0x4101b000   ; SEMA42_0 GATE0
+ldrb   r1, [r0]          ; GATE0 == 0 なら 1 を返す
+...
+; M4 0x1ffda066:
+bl     0x1ffd54a4
+cmp    r0, #0
+beq    normal_wait       ; GATE0 != 0 -> 通常 WAIT (SLEEPDEEP=0, M4クロック維持)
+; GATE0 == 0 -> SMC0_PMCTRL = 2 (VLPS/STOP), SCB->SCR |= 4 (SLEEPDEEP), WFI!
+```
+
+- CPU テスト時は A7 が毎 µs M4 バスを叩いていたため M4 がスリープできず 100% 速度で動いていた一方、`eDMA0` 再生時は A7 がアイドルになった瞬間に M4 が **`VLPS/STOP` に突入して `APLL` / `SAI0` / `eDMA0` クロックを 90% の時間停止**させていました。
+- 純正 A7 ファーム（`0x6017aed4`）と同様に、`exword_pcm_prepare()` で **`SEMA42_0 GATE0` (`0x4101B000`) に A7 ドメイン値 `2` を書き込んでロック**し、`exword_pcm_close()` で `0` を書き込んで解放するようにしたところ、再生中のみ M4 が通常 `WAIT` に留まり、ALSA 再生・`amixer` 音量・ヘッドホン自動切替・44.1 kHz MP3（`/etc/asound.conf` の `plug` 経由リサンプル + `mpg123`）まですべてクリアに動作しました。
+
+---
+
+## 6. ビルド・再現方法の要点
+
+詳細はリポジトリの `README.md` にまとめています。
+
+1. **ブートローダ生成（手元の `DATAOUT.BIN` から鍵を自動抽出）**:
+   ```sh
+   cd bootloader
+   make boot.bin
+   make exupdate FIRMWARE=../DATAOUT.BIN OUT=../EXUPDATE.bin
+   ```
+2. **Linux 6.12 + 720 MHz 対応 DTB のビルド（Docker）**:
+   ```sh
+   docker build -t exword-arm-builder -f kernel/Dockerfile.builder kernel
+   docker volume create exword_linux_src
+   docker run --rm -v exword_linux_src:/build exword-arm-builder bash -c \
+     "curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz | tar -xJ -C /build"
+   docker run --rm -e EXWORD_STOCK_HSRUN=720 \
+     -v exword_linux_src:/build -v "$PWD/kernel:/src_in:ro" -v "$PWD/linux_out:/out" \
+     exword-arm-builder bash /src_in/make_kernel.sh
+   ```
+3. **microSD 配置**:
+   - p1 (FAT32): `EXUPDATE.bin`, `linux_out/ZIMAGE`, `linux_out/EXWORD.DTB`
+   - p2 (ext4, 任意): `sudo bash kernel/setup_alpine_sd.sh /dev/sdX2` で永続 Alpine Linux を展開
+
+---
+
+## リポジトリ・免責事項
+
+- **GitHub**: https://github.com/RPbeee/ExHacked-Word
+- 本記事およびリポジトリにはカシオ純正ファームウェア・辞書データ・暗号鍵は一切含まれていません。検証はすべて所有する実機上で行っています。

@@ -24,7 +24,7 @@ linux_out/
 # Local scratch notes & debug artifacts
 consult_*.txt
 name.txt
-KERNELPANIC.jpg
+/KERNELPANIC.jpg
 
 # OS / Python cruft
 .DS_Store
