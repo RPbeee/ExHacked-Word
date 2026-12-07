@@ -270,6 +270,31 @@ static void exword_kbd_poll(struct work_struct *work)
 	schedule_delayed_work(&kbd->poll_work, msecs_to_jiffies(POLL_MS));
 }
 
+static struct exword_kbd *exword_kbd_instance;
+
+void exword_kbd_prepare_poweroff(void);
+void exword_kbd_prepare_poweroff(void)
+{
+	struct exword_kbd *kbd = exword_kbd_instance;
+	unsigned int r;
+
+	if (!kbd)
+		return;
+
+	cancel_delayed_work_sync(&kbd->poll_work);
+
+	/* Release rows 1..8 and drive row 0 (PTB2) LOW so Power key pulls PTB6 LOW */
+	for (r = 1; r < NUM_ROWS; r++)
+		kbd_set_row(kbd, r, false);
+	kbd_set_row(kbd, 0, true);
+
+	/* Re-enable M4 Power button wakeup IRQ on PTB6 (matches M4 0x1ffdb608) */
+	writel_relaxed(0x00000040u, kbd->pctlb + 0xA0u); /* clear PCTLB_ISFR bit 6 */
+	writel_relaxed(0x00080000u, kbd->pctlb + 0x18u); /* PCTLB_PCR6 IRQC=8 (logic 0) */
+	dsb();
+}
+EXPORT_SYMBOL_GPL(exword_kbd_prepare_poweroff);
+
 static int exword_kbd_probe(struct platform_device *pdev)
 {
 	struct exword_kbd *kbd;
@@ -328,6 +353,7 @@ static int exword_kbd_probe(struct platform_device *pdev)
 
 	INIT_DELAYED_WORK(&kbd->poll_work, exword_kbd_poll);
 	platform_set_drvdata(pdev, kbd);
+	exword_kbd_instance = kbd;
 	schedule_delayed_work(&kbd->poll_work, msecs_to_jiffies(30));
 	return 0;
 }
@@ -336,6 +362,7 @@ static void exword_kbd_remove(struct platform_device *pdev)
 {
 	struct exword_kbd *kbd = platform_get_drvdata(pdev);
 
+	exword_kbd_instance = NULL;
 	cancel_delayed_work_sync(&kbd->poll_work);
 }
 

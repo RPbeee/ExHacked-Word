@@ -161,12 +161,23 @@ Linux ブート前に `dumper.c` を `0x63700080` から実行し、ランタイ
 - 純正の `LPSPI2` (`0x40290000`, `PTF8/9/10` ALT3 + `PTF5` CS) は `PCC2_LPSPI2` (`0x403F00A4`) の親クロックが `nic1_bus_clk` (`PCS=5`) になっていたため、CPUFreq 切替時に SPI クロックが変動して Wi-Fi が不安定化していました。
 - Linux ドライバでは `PCC2_LPSPI2` を固定 48 MHz の **`FIRC_BUS_CLK` (`PCS=3`, SCK = 8 MHz)** へ切り替え、`LPSPI_SR.MBF` 完了待ちと CS セットアップ/ホールドマージンを入れることで、CPUFreq から完全に独立させました。
 
-### 4.4 バッテリー・USB 電源監視＆ハードウェア再起動 (`exword_power.c`)
+### 4.4 電源監視・内蔵RTC・再起動・シャットダウン・省電力 (`exword_power.c` / `exword_drm.c`)
 - **バッテリー ADC**: M4 ドメイン `LPADC1` (`0x410AD000`)、`PCC1_ADC1` (`0x410B20B4`) = `0x41000000` (SOSC 24 MHz)、入力ピン `PTB12` (`IOMUXC0 +0xB0 = 0`, CH13)。
 - **サンプリング式（純正完全一致）**: `CFG=0x80000010`, `TCTRL0=0x01000000`, `CMDL1=0x0000200D`, `CMDH1=0x00020200` で 3 サンプル連続取得し、最小値を捨てて上位 2 サンプルの平均を `>> 2` することで 10-bit ADC 値（`0..1023`, `VREF = 3.300 V`）を得ます。
+- **内蔵電池バックアップ RTC (`/dev/rtc0`)**:
+  - i.MX 7ULP 内蔵 SNVS (`0x41070000`) は M4 ドメイン専用で A7 からゼロ読み出しとなる一方、実機の時計は **ROHM PMIC (I2C `0x4B`, reg `0x2D..0x35`)** の BCD RTC を M4 が管理していることを特定。
+  - 共通 `mutex` 排他付きの MU チャネル 2 RPC (`exword_mu_rpc()`) 経由で **`0xB004`（読出・7バイト BCD）** / **`0xB003`（書込・6バイト BCD）** を呼び出し、標準 `/dev/rtc0`（`CONFIG_RTC_HCTOSYS=y`）として公開しています。
+- **バックライト輝度＆画面スリープ (`exword_drm.c`)**:
+  - 純正テーブル (`[(222,0), (133,1), (204,1), (155,2), (198,2)]`) に基づき、LED 電流レンジ GPIO 2 本（`PTF4` @ `0x400F00C4/C8`、`PTB11` @ `0x4100F044/48`）と MIPI-DBI `0x51` (`WRDISBV`) を純正フリッカー防止順序（レンジ低下時は GPIO 先行、上昇時は `0x51`→400µs→GPIO）で 0..255 制御。
+  - `bl_power` および DRM CRTC `atomic_disable`/`atomic_enable`（`xset dpms` 連携）でバックライト消灯＋`0x28` (`DISPOFF`)＋`0x10` (`SLPIN`) へ移行し、復帰時は `0x11` (`SLPOUT`)→120ms→`0x29` (`DISPON`)→`shadow` 全画面再描画→輝度復元を行います。
+- **低クロック省電力 (`exword_cpufreq.c`)**:
+  - `exword_mu_rpc()` で RTC と MU 競合を排他しつつ、`exword_set_mode()` を `readl_poll_timeout_atomic` 化。`cpu-mode eco` では RUN モード内 `ondemand`（`327.7 ↔ 475.2 MHz @ 1.00V`、VCO 再ロック・PMIC 切替なし）でアイドル時 CPU 消費電力を大幅低減し、`cpu-mode turbo` で `720 MHz @ 1.125V` へ切り替え可能です。
 - **ハードウェア再起動 (`register_restart_handler`)**:
   - 純正 A7 リセットスタブ（SRAM `0x20005910`）を解析し、通常はクロック停止されている `PCC0_WDOG0`（`0x410260A8 |= BIT(30)`）を解除した上で `WDOG0`（`0x41025000`: `TOVAL=0x100`, `CS=0x1A0`）＋ `MU_B_CR` (`0x40220064 |= BIT(3)`) ＋ `SIM_M4` (`0x410A3000 |= BIT(0)`) によるフルチップ・ウォームリセットを実装。
   - リセット前に共有 SRAM `0x20007810` へ `0xca00` を書けば通常の電子辞書へ、**`0xca07`（`/sys/class/power_supply/exword-battery/reboot_mode = test` / `reboot-test` コマンド）を書けば複数キー同時押し不要で直接 `TEST MENU` へ再起動**します。
+- **ハードウェアシャットダウン (`pm_power_off`)**:
+  - `exword_drm_panel_poweroff()` で LCD/バックライトを消灯し、`exword_kbd_prepare_poweroff()` で Linux キーボード走査停止＋Row 0 (`PTB2`) LOW 駆動＋M4 電源ボタン割込 (`PCTLB_PCR6 = 0x00080000`, `PTB6`) を復旧。
+  - A7 を HSRUN→RUN (`FIRC` 48 MHz + PMIC `1.00V`) へ落とした後、MU コマンド **`0x8003` (`arg=1`)** を送信して A7 を **VLLS (`PMC1+0x14 |= BIT(28)`, `SMC1_PMCTRL = 4`, `WFI`)** へ移行。M4 (`0x1ffe2040`) が `MU_A_SR[6:5] == 3` を確認して A7 電源レールを完全遮断し、LLWU0 経由で電源ボタン押下によるクリーン復帰を実現しています。
 - **判定・カーブ**:
   - 電池未装着: `adc10 < 286` (`0x11E`, 約 0.92V)
   - 純正しきい値 (`0x60163504`): アルカリ `598 / 640 / 726`、Ni-MH `598 / 655 / 703`（`battery_type` sysfs で切替可）

@@ -14,7 +14,10 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/backlight.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/fb.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
 #include <linux/kernel.h>
@@ -51,11 +54,23 @@
 extern void exword_lcdcon_handover(void);
 
 #define EXWORD_RGPIO1_PA	0x400F0000UL
+#define EXWORD_RGPIO0_PA	0x4100F000UL
 #define EXWORD_FLEXBUS_PA	0x40100000UL
 #define EXWORD_LCD_PA		0xB0000000UL
 #define RGPIO1_PSOR_OFF		0x04u
 #define RGPIO1_PCOR_OFF		0x08u
 #define DC_BIT			0x00010000u
+
+/* Backlight LED current-range GPIOs (stock A7 0x6001559c..0x600155d8) */
+#define RGPIO4_PTF_PSOR_OFF	0xC4u	/* 0x400F00C4 (offset inside RGPIO1_PA) */
+#define RGPIO4_PTF_PCOR_OFF	0xC8u	/* 0x400F00C8 */
+#define BL_PTF4_BIT		BIT(4)
+#define RGPIO0_PTB_PSOR_OFF	0x44u	/* 0x4100F044 */
+#define RGPIO0_PTB_PCOR_OFF	0x48u	/* 0x4100F048 */
+#define BL_PTB11_BIT		BIT(11)
+
+#define EXWORD_BL_MAX		255
+#define EXWORD_BL_DEFAULT	230	/* Range 2, WRDISBV=198 (0xC6 stock boot) */
 
 #define FB_CSCR0_OFF		0x08u
 #define FB_CSCR_WS_MASK		0x0000FC00u
@@ -82,10 +97,19 @@ struct exword_drm_dev {
 	struct drm_display_mode mode;
 
 	void __iomem *gpio1;
+	void __iomem *gpio0;
 	void __iomem *flexbus;
 	void __iomem *lcd;
 	u32 orig_cscr0;
 	u32 fast_cscr0;
+
+	/* Backlight & LCD sleep state (protected by bus_lock) */
+	struct backlight_device *backlight;
+	int bl_brightness;
+	u8 bl_range;
+	bool crtc_blanked;
+	bool bl_blanked;
+	bool panel_sleeping;
 
 	/* Cached RGB565 buffers */
 	u8 *primary_buf;	/* Clean primary plane RGB565 (without cursor) */
@@ -132,6 +156,157 @@ static inline void lcd_data16(struct exword_drm_dev *exdev, u16 d)
 	writew_relaxed(d, exdev->lcd);
 	dmb();
 }
+
+static struct exword_drm_dev *exword_drm_instance;
+
+static void exword_bl_set_range_gpio(struct exword_drm_dev *exdev, u8 range)
+{
+	if (range == 1) {
+		writel_relaxed(BL_PTF4_BIT, exdev->gpio1 + RGPIO4_PTF_PSOR_OFF);
+		if (exdev->gpio0)
+			writel_relaxed(BL_PTB11_BIT, exdev->gpio0 + RGPIO0_PTB_PCOR_OFF);
+	} else if (range >= 2) {
+		writel_relaxed(BL_PTF4_BIT, exdev->gpio1 + RGPIO4_PTF_PCOR_OFF);
+		if (exdev->gpio0)
+			writel_relaxed(BL_PTB11_BIT, exdev->gpio0 + RGPIO0_PTB_PSOR_OFF);
+	} else {
+		writel_relaxed(BL_PTF4_BIT, exdev->gpio1 + RGPIO4_PTF_PCOR_OFF);
+		if (exdev->gpio0)
+			writel_relaxed(BL_PTB11_BIT, exdev->gpio0 + RGPIO0_PTB_PCOR_OFF);
+	}
+	dmb();
+	exdev->bl_range = range;
+}
+
+static void exword_bl_decode(int brightness, u8 *wrdisbv, u8 *range)
+{
+	if (brightness <= 0) {
+		*wrdisbv = 0;
+		*range = 0;
+	} else if (brightness <= 63) {
+		*range = 0;
+		*wrdisbv = (u8)(20 + ((brightness - 1) * 235) / 62);
+	} else if (brightness <= 143) {
+		*range = 1;
+		*wrdisbv = (u8)(96 + ((brightness - 64) * 159) / 79);
+	} else {
+		if (brightness > EXWORD_BL_MAX)
+			brightness = EXWORD_BL_MAX;
+		*range = 2;
+		/* Cap WRDISBV at 215 (stock max 198) to protect USB-only power rail */
+		*wrdisbv = (u8)(128 + ((brightness - 144) * 87) / 111);
+	}
+}
+
+static void exword_bl_apply_locked(struct exword_drm_dev *exdev, int brightness)
+{
+	u8 wrdisbv, new_range;
+	u8 old_range = exdev->bl_range;
+
+	exword_bl_decode(brightness, &wrdisbv, &new_range);
+
+	/* Stock Casio anti-flicker ordering (0xfdce80..0xfdcf38) */
+	if (new_range < old_range) {
+		exword_bl_set_range_gpio(exdev, new_range);
+		lcd_cmd(exdev, 0x51);
+		lcd_data16(exdev, wrdisbv);
+	} else if (new_range > old_range) {
+		lcd_cmd(exdev, 0x51);
+		lcd_data16(exdev, wrdisbv);
+		udelay(400);
+		exword_bl_set_range_gpio(exdev, new_range);
+	} else {
+		exword_bl_set_range_gpio(exdev, new_range);
+		lcd_cmd(exdev, 0x51);
+		lcd_data16(exdev, wrdisbv);
+	}
+}
+
+static void lcd_push_rect_words(struct exword_drm_dev *exdev,
+				const u8 *src_buf,
+				unsigned int wx0, unsigned int wx1,
+				unsigned int y0, unsigned int y1);
+static void exword_flush_dirty_locked(struct exword_drm_dev *exdev);
+
+static void exword_panel_update_power_locked(struct exword_drm_dev *exdev)
+{
+	bool want_sleep = exdev->crtc_blanked || exdev->bl_blanked;
+
+	if (want_sleep && !exdev->panel_sleeping) {
+		exword_bl_apply_locked(exdev, 0);
+		lcd_cmd(exdev, 0x28);	/* DISPOFF */
+		msleep(20);
+		lcd_cmd(exdev, 0x10);	/* SLPIN */
+		msleep(5);
+		exdev->panel_sleeping = true;
+	} else if (!want_sleep && exdev->panel_sleeping) {
+		lcd_cmd(exdev, 0x11);	/* SLPOUT */
+		msleep(120);
+		lcd_cmd(exdev, 0x29);	/* DISPON */
+		msleep(20);
+		exdev->panel_sleeping = false;
+		lcd_push_rect_words(exdev, exdev->shadow, 0, LCD_WORDS, 0, LCD_H);
+		if (exdev->has_dirty)
+			exword_flush_dirty_locked(exdev);
+		exword_bl_apply_locked(exdev, exdev->bl_brightness);
+	}
+}
+
+void exword_drm_panel_poweroff(void);
+void exword_drm_panel_poweroff(void)
+{
+	struct exword_drm_dev *exdev = exword_drm_instance;
+
+	if (!exdev)
+		return;
+	if (mutex_trylock(&exdev->bus_lock)) {
+		exword_bl_apply_locked(exdev, 0);
+		if (!exdev->panel_sleeping) {
+			lcd_cmd(exdev, 0x28);
+			mdelay(20);
+			lcd_cmd(exdev, 0x10);
+			mdelay(5);
+			exdev->panel_sleeping = true;
+		}
+		mutex_unlock(&exdev->bus_lock);
+	} else {
+		/* Best-effort GPIO LED off if bus_lock is busy during emergency halt */
+		exword_bl_set_range_gpio(exdev, 0);
+	}
+}
+EXPORT_SYMBOL_GPL(exword_drm_panel_poweroff);
+
+static int exword_bl_update_status(struct backlight_device *bd)
+{
+	struct exword_drm_dev *exdev = bl_get_data(bd);
+	int brightness = bd->props.brightness;
+	bool blank = backlight_is_blank(bd);
+
+	mutex_lock(&exdev->bus_lock);
+	exdev->bl_brightness = clamp(brightness, 0, EXWORD_BL_MAX);
+	exdev->bl_blanked = blank;
+	exword_panel_update_power_locked(exdev);
+	if (!exdev->panel_sleeping)
+		exword_bl_apply_locked(exdev, exdev->bl_brightness);
+	mutex_unlock(&exdev->bus_lock);
+	return 0;
+}
+
+static int exword_bl_get_brightness(struct backlight_device *bd)
+{
+	struct exword_drm_dev *exdev = bl_get_data(bd);
+	int val;
+
+	mutex_lock(&exdev->bus_lock);
+	val = exdev->panel_sleeping ? 0 : exdev->bl_brightness;
+	mutex_unlock(&exdev->bus_lock);
+	return val;
+}
+
+static const struct backlight_ops exword_bl_ops = {
+	.update_status  = exword_bl_update_status,
+	.get_brightness = exword_bl_get_brightness,
+};
 
 static void lcd_push_rect_words(struct exword_drm_dev *exdev,
 				const u8 *src_buf,
@@ -279,7 +454,7 @@ static void exword_flush_dirty_locked(struct exword_drm_dev *exdev)
 	bool cursor_hit = false;
 	unsigned int cx0 = 0, cx1 = 0, cy0 = 0, cy1 = 0;
 
-	if (!exdev->has_dirty)
+	if (!exdev->has_dirty || exdev->panel_sleeping)
 		return;
 
 	x0 = (unsigned int)max(0, exdev->dirty_rect.x1) & ~1u;
@@ -660,6 +835,8 @@ static void exword_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 
 	mutex_lock(&exdev->bus_lock);
+	exdev->crtc_blanked = false;
+	exword_panel_update_power_locked(exdev);
 	exword_mark_dirty_locked(exdev, &full);
 	exword_flush_dirty_locked(exdev);
 	mutex_unlock(&exdev->bus_lock);
@@ -670,6 +847,18 @@ static void exword_crtc_atomic_enable(struct drm_crtc *crtc,
 static void exword_crtc_atomic_disable(struct drm_crtc *crtc,
 				       struct drm_atomic_state *state)
 {
+	struct exword_drm_dev *exdev = drm_to_exword(crtc->dev);
+	int idx;
+
+	if (!drm_dev_enter(&exdev->drm, &idx))
+		return;
+
+	mutex_lock(&exdev->bus_lock);
+	exdev->crtc_blanked = true;
+	exword_panel_update_power_locked(exdev);
+	mutex_unlock(&exdev->bus_lock);
+
+	drm_dev_exit(idx);
 }
 
 static const struct drm_crtc_helper_funcs exword_crtc_helper_funcs = {
@@ -815,10 +1004,14 @@ static int exword_drm_probe(struct platform_device *pdev)
 	mutex_init(&exdev->bus_lock);
 
 	exdev->gpio1   = devm_ioremap(dev, EXWORD_RGPIO1_PA, SZ_4K);
+	exdev->gpio0   = devm_ioremap(dev, EXWORD_RGPIO0_PA, SZ_4K);
 	exdev->flexbus = devm_ioremap(dev, EXWORD_FLEXBUS_PA, SZ_4K);
 	exdev->lcd     = devm_ioremap(dev, EXWORD_LCD_PA, SZ_4K);
 	if (!exdev->gpio1 || !exdev->lcd)
 		return -ENOMEM;
+
+	exdev->bl_brightness = EXWORD_BL_DEFAULT;
+	exdev->bl_range = 2;
 
 	/*
 	 * Casio stock FB_CSCR0 (0x004c07c0: WS=1, BSTW=0, 23.2 MB/s) is already
@@ -913,6 +1106,24 @@ static int exword_drm_probe(struct platform_device *pdev)
 	mutex_unlock(&exdev->bus_lock);
 
 	platform_set_drvdata(pdev, exdev);
+	exword_drm_instance = exdev;
+
+	{
+		struct backlight_properties bl_props = {
+			.type = BACKLIGHT_RAW,
+			.max_brightness = EXWORD_BL_MAX,
+			.brightness = EXWORD_BL_DEFAULT,
+			.power = FB_BLANK_UNBLANK,
+		};
+
+		exdev->backlight = devm_backlight_device_register(
+			dev, "exword-backlight", dev, exdev, &exword_bl_ops, &bl_props);
+		if (IS_ERR(exdev->backlight)) {
+			dev_warn(dev, "backlight registration failed: %ld\n",
+				 PTR_ERR(exdev->backlight));
+			exdev->backlight = NULL;
+		}
+	}
 
 	ret = drm_dev_register(drm, 0);
 	if (ret)
@@ -935,6 +1146,7 @@ static void exword_drm_remove(struct platform_device *pdev)
 {
 	struct exword_drm_dev *exdev = platform_get_drvdata(pdev);
 
+	exword_drm_instance = NULL;
 	drm_dev_unplug(&exdev->drm);
 	drm_atomic_helper_shutdown(&exdev->drm);
 	vfree(exdev->shadow);

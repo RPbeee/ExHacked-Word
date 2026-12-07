@@ -11,15 +11,15 @@
 | 機能 | ハードウェア / 実装 | Linux デバイス / 状態 |
 |---|---|---|
 | **ブートローダ** | `TEST MENU -> OS UPDATE` (`UPDADN_Z.BIN`, 平文 7.3 KB・鍵不要)<br>（従来の `DEVELOPER MENU -> EXECUTE SECURE ADDIN` も互換対応） | 非破壊・SD カード起動（内蔵 eMMC は完全無改変） |
-| **ディスプレイ (DRM/KMS)** | 864×480 RGB565 FlexBus MIPI-DBI LCD (`0xB0000000`, HX8398 系)<br>64×64 ARGB8888 カーソルプレーン + 差分矩形 `writesl()` 転送 | `/dev/dri/card0` (`panel-mipi-dbi`) + `/dev/fb0` (`fbcon`) ([exword_drm.c](kernel/drivers/exword_drm.c)) |
+| **ディスプレイ (DRM/KMS)** | 864×480 RGB565 FlexBus MIPI-DBI LCD (`0xB0000000`, HX8398 系)<br>64×64 ARGB8888 カーソルプレーン + 差分矩形 `writesl()` 転送 + 3段GPIO/MIPI-DBI `0x51` バックライト + 画面スリープ (`DISPOFF`/`SLPIN`) | `/dev/dri/card0` (`panel-mipi-dbi`), `/dev/fb0` (`fbcon`), `/sys/class/backlight/exword-backlight`, DRM DPMS ([exword_drm.c](kernel/drivers/exword_drm.c)) |
 | **3D / 2D GPU** | Vivante **GC600 / GC7000NanoUltra** (`0x41800000`, 3D) + **GC320** (`0x41880000`, 2D) | `/dev/dri/renderD128` (`etnaviv` DRM + Mesa `kmsro` OpenGL 2.0/2.1 & GLES 2.0) |
 | **タッチパネル / スタイラス** | **ROHM BU21029MUV** (`LPI2C1 @ 0x41035000`, addr `0x40`) + `PTB3` PENIRQ<br>M4 SRAM (`0x1ffea3f4`) の工場キャリブレーション値を自動読込 | `/dev/input/event1` (`ABS_X`/`ABS_Y`/`BTN_TOUCH`, 100 Hz) ([exword_touch.c](kernel/drivers/exword_touch.c)) |
 | **物理キーボード** | M4 ドメイン `RGPIO0` 9×8 直接マトリクス走査（48 キー＋Fn 層） | `/dev/input/event0` 同時押し対応 ([exword_mukbd.c](kernel/drivers/exword_mukbd.c)) |
 | **microSD ストレージ** | `uSDHC0` (`0x40370000`) + `PTD6` 電源レギュレータ | `/dev/mmcblk0p1` (FAT32 `/boot`), `/dev/mmcblk0p2` (ext4 Alpine) |
 | **USB シリアル** | ChipIdea USB OTG (`0x40330000`) Gadget CDC-ACM | `/dev/ttyGS0`（ホスト PC からシリアルログイン可能） |
 | **Wi-Fi** | Microchip `ATWINC1510-MR210PB` (FW 19.6.7, Ethernet Bypass Mode)<br>`LPSPI2` を独立 `FIRC_BUS_CLK` (48 MHz, SCK=8 MHz) 駆動 | `wlan0` / WPA2-PSK / DHCP / `sshd` ([exword_winc1500.c](kernel/drivers/exword_winc1500.c)) |
-| **CPU 周波数制御** | i.MX 7ULP Cortex-A7 (`SCG1` / `SMC1` / `PMC1`) | `/sys/devices/system/cpu/cpufreq` 最大 678 MHz（実験 720 MHz, 起動時自動設定可）([exword_cpufreq.c](kernel/drivers/exword_cpufreq.c)) |
-| **バッテリー / USB 電源 / 再起動** | `LPADC1` CH13 (`PTB12`, 単3×2本) + `PTB19` VBUS + `WDOG0` ハードウェアリセット | `/sys/class/power_supply/exword-{battery,usb}`, `reboot` / `reboot-test`（TEST MENU 直行）([exword_power.c](kernel/drivers/exword_power.c)) |
+| **CPU 周波数・省電力制御** | i.MX 7ULP Cortex-A7 (`SCG1` / `SMC1` / `PMC1`) | `327.7 MHz @ 1.00V` (RUN `powersave`/`ondemand`) ↔ `475.2 MHz` ↔ `720 MHz @ 1.125V` (HSRUN), `cpu-mode` ([exword_cpufreq.c](kernel/drivers/exword_cpufreq.c)) |
+| **電源 / RTC / 再起動 / シャットダウン** | `LPADC1` CH13 電池監視 + `PTB19` VBUS + PMIC `0x4B` 内蔵 RTC (M4 MU `0xB004`/`0xB003`) + `WDOG0` リセット + M4 VLLS `poweroff` (`0x8003`) | `/sys/class/power_supply/exword-{battery,usb}`, `/dev/rtc0` (`hwclock`), `reboot` / `reboot-test` / `poweroff`（電源ボタン復帰対応）([exword_power.c](kernel/drivers/exword_power.c)) |
 | **オーディオ (ALSA)** | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` + `SEMA42_0 GATE0` M4 覚醒ロック | `hw:0,0` / スピーカー・イヤホン自動切替 / 16 段階音量 / MP3 再生 ([exword_audio.c](kernel/drivers/exword_audio.c)) |
 | **GUI デスクトップ (実験)** | Xorg (`modesetting` + `Glamor`, `DefaultDepth 16` RGB565 ネイティブ) + `i3wm` + `i3bar` | Vivante GC600 ハードウェア描画 (`glxgears` ~43 FPS / `mpv` 24 fps 再生 / 2D 最大 100 FPS) ([config/x11/](config/x11/)) |
 
@@ -200,19 +200,33 @@ apk add mpg123
 mpg123 song.mp3
 ```
 
-### CPU 周波数変更（`EXWORD_STOCK_HSRUN=720` 付き DTB の場合）
+### 省電力・バックライト・画面スリープ・内蔵時計・電源制御
 ```sh
-cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies
-echo 720000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_setspeed
-cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq
-```
+# バックライト輝度調整 (0..255, +/-) と画面スリープ
+brightness 120
+brightness -
+brightness +
+brightness sleep    # LCD DISPOFF+SLPIN + バックライト消灯
+brightness wake     # SLPOUT+DISPON + 再描画
 
-### バッテリー・USB 電源状態の確認＆クリーン再起動
-```sh
+# CPU 省電力プロファイル切替
+cpu-mode eco        # RUN モード ondemand (327.7 <-> 475.2 MHz @ 1.00V)
+cpu-mode low        # powersave 固定 (327.7 MHz @ 1.00V)
+cpu-mode turbo      # 720 MHz @ 1.125V HSRUN
+cpu-mode status
+
+# 内蔵電池バックアップ RTC (/dev/rtc0, 起動時に自動反映・終了時に自動保存)
+hwclock -r          # ハードウェア RTC 読み出し
+hwclock -w          # 現在システム時刻を RTC へ保存
+
+# バッテリー・USB 電源状態の確認
 cat /sys/class/power_supply/exword-usb/online
 cat /sys/class/power_supply/exword-battery/{present,status,voltage_now,capacity,battery_type}
 # Ni-MH (eneloop 等) を使う場合:
 echo nimh > /sys/class/power_supply/exword-battery/battery_type
+
+# クリーンシャットダウン（M4 VLLS 完全電源OFF、電源ボタンで復帰）
+poweroff
 
 # クリーン再起動（通常の電子辞書へ戻る）
 reboot
@@ -252,7 +266,8 @@ reboot-test
 | :--- | :--- |
 | `F1` / `F2` / `F3`（上段辞書キー） | ワークスペース 1〜3 切替（`Shift` 併用で移動） |
 | `F4` / `Shift+F4` | 分割⇔タブ切替 / フルスクリーン |
-| `F5` / `F6` | `xterm` 起動 / `dmenu_run` 起動 |
+| `F5` / `F6` | `xterm` 起動 / `dmenu_run` 起動（`Shift+F5`/`F6` でバックライト暗/明） |
+| `Ctrl+Shift+s` / `Ctrl+Shift+p` | 画面スリープ (`xset dpms force off`) / CPU `eco`↔`turbo` トグル |
 | `Ctrl+Shift` + 矢印 / `h` / `v` | フォーカス移動 / 横分割 / 縦分割 |
 | `Ctrl+Shift+z` / `q` / `e` | リサイズモード / ウィンドウ終了 / X11 終了 |
 | スタイラス（750ms 長押し） | 左クリック・ドラッグ（長押しで右クリック） |

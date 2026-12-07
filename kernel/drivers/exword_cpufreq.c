@@ -54,29 +54,15 @@ static const char * const clock_names[] = {
 #define PMC1_LDOVLF		BIT(8)
 #define PMC1_LDOEN		BIT(31)
 
-#define STOCK_MUB_BASE		0x40220000
-#define STOCK_MUB_TR2		0x28
-#define STOCK_MUB_SR		0x60
-#define STOCK_MUB_TE2		BIT(21)
-#define STOCK_MU_CHANNEL	2
-#define STOCK_MU_SLOTS_BASE	0x2f028000
-#define STOCK_MU_SLOT_COUNT	32
-#define STOCK_MU_SLOT_SIZE	72
-#define STOCK_MU_SLOT_STATUS	4
-#define STOCK_MU_SLOT_OWNER	8
-#define STOCK_MU_SLOT_LENGTH	9
-#define STOCK_MU_SLOT_CHANNEL	10
-#define STOCK_MU_SLOT_FLAGS	11
-#define STOCK_MU_SLOT_PAYLOAD	12
-#define STOCK_MU_SLOT_FREE	0xff
-#define STOCK_MU_FLAGS		5
-#define STOCK_MU_TIMEOUT_US	500000
 #define STOCK_PMIC_SET_A7	0xa804
 #define STOCK_PMIC_READ		0x9803
 #define STOCK_PMIC_A7_VSEL	0x14
 #define STOCK_PMIC_A7_VSEL2	0x17
 #define STOCK_PMIC_RUN_SEL	6
 #define STOCK_PMIC_HSRUN_SEL	8
+
+extern int exword_mu_rpc(u16 command, const void *tx, u8 tx_len,
+			 void *rx, u8 *rx_len);
 
 #define EXWORD_RUN_MIN_UV	1000000
 #define EXWORD_HSRUN_MIN_UV	1090000
@@ -99,9 +85,7 @@ struct exword_cpufreq {
 	void __iomem *smc1;
 	void __iomem *pmc1;
 	void __iomem *scg1;
-	void __iomem *stock_mu;
-	void __iomem *stock_slots;
-	void __iomem *stock_pending;
+	bool stock_mu;
 	bool stock_raise_requested;
 	bool boot_freq_applied;
 	u32 boot_freq_khz;
@@ -118,7 +102,7 @@ static int exword_cpufreq_init(struct cpufreq_policy *policy)
 	struct exword_cpufreq *data = cpufreq_get_driver_data();
 
 	policy->clk = data->clocks[ARM].clk;
-	cpufreq_generic_init(policy, data->table, CPUFREQ_ETERNAL);
+	cpufreq_generic_init(policy, data->table, 1000000);
 
 	if (data->boot_freq_khz && !data->boot_freq_applied) {
 		unsigned int i, best = 0;
@@ -140,10 +124,12 @@ static int exword_cpufreq_init(struct cpufreq_policy *policy)
 				dev_warn(data->dev,
 					 "failed to apply boot frequency %u kHz: %d\n",
 					 best_freq, ret);
-			else
+			else {
+				policy->cur = clk_get_rate(policy->clk) / 1000;
 				dev_info(data->dev,
 					 "boot CPU frequency set to %u kHz\n",
 					 best_freq);
+			}
 		}
 	}
 	return 0;
@@ -242,72 +228,37 @@ static int exword_set_mode(struct exword_cpufreq *data, struct clk *arm,
 	ret = clk_set_parent(arm, core);
 	if (ret)
 		return ret;
-	ret = readl_poll_timeout(data->smc1 + SMC1_PMSTAT, mode,
-				 (mode & 0xff) == (hsrun ? SMC1_STAT_HSRUN : SMC1_STAT_RUN),
-				 1, 1000);
+	ret = readl_poll_timeout_atomic(data->smc1 + SMC1_PMSTAT, mode,
+					(mode & 0xff) == (hsrun ? SMC1_STAT_HSRUN : SMC1_STAT_RUN),
+					1, 1000);
 	if (ret)
 		return ret;
-	return readl_poll_timeout(data->pmc1 + PMC1_STATUS, mode,
-				  !(mode & PMC1_LDOVLF), 1, 1000);
+	return readl_poll_timeout_atomic(data->pmc1 + PMC1_STATUS, mode,
+					 !(mode & PMC1_LDOVLF), 1, 1000);
 }
 
 /*
- * The stock A7 firmware posts a slot index to MU channel 2. The M4 worker
- * dispatches the command and only then marks the A7 slot free again.
- * CPUFreq serializes the A7 sender. A timed-out slot still belongs to M4.
+ * Uses the shared mutex-serialized M4 MU channel 2 RPC in exword_power.c so
+ * dynamic CPUFreq (ondemand/conservative) never races with RTC accesses.
  */
 static int exword_stock_command(struct exword_cpufreq *data, u16 command,
 				u32 argument, u8 *response)
 {
-	void __iomem *slot;
-	unsigned int index;
-	u32 status, value;
-	u8 owner;
+	u32 value = 0;
+	u8 rx_len = sizeof(value);
 	int ret;
 
-	if (data->stock_pending) {
-		if (readb(data->stock_pending + STOCK_MU_SLOT_OWNER) != STOCK_MU_SLOT_FREE)
-			return -EBUSY;
-		data->stock_pending = NULL;
-	}
-
-	ret = readl_poll_timeout(data->stock_mu + STOCK_MUB_SR, status,
-				 status & STOCK_MUB_TE2, 100, STOCK_MU_TIMEOUT_US);
-	if (ret)
-		return ret;
-	for (index = 0; index < STOCK_MU_SLOT_COUNT; index++) {
-		slot = data->stock_slots + index * STOCK_MU_SLOT_SIZE;
-		if (readb(slot + STOCK_MU_SLOT_OWNER) == STOCK_MU_SLOT_FREE)
-			break;
-	}
-	if (index == STOCK_MU_SLOT_COUNT)
-		return -ENOSPC;
-
-	writeb(0, slot + STOCK_MU_SLOT_OWNER);
-	writel(0, slot + STOCK_MU_SLOT_STATUS);
-	writeb(STOCK_MU_CHANNEL, slot + STOCK_MU_SLOT_CHANNEL);
-	writeb(STOCK_MU_FLAGS, slot + STOCK_MU_SLOT_FLAGS);
-	writel(BIT(16) | command, slot + STOCK_MU_SLOT_PAYLOAD);
-	writel(argument, slot + STOCK_MU_SLOT_PAYLOAD + sizeof(u32));
-	writeb(2 * sizeof(u32), slot + STOCK_MU_SLOT_LENGTH);
-	wmb();
-	data->stock_pending = slot;
 	if (command == STOCK_PMIC_SET_A7 && argument)
 		data->stock_raise_requested = true;
-	writel(index, data->stock_mu + STOCK_MUB_TR2);
 
-	ret = readb_poll_timeout(slot + STOCK_MU_SLOT_OWNER, owner,
-				 owner == STOCK_MU_SLOT_FREE, 100, STOCK_MU_TIMEOUT_US);
-	if (ret) {
-		dev_err(data->dev, "M4 timeout for command %#x, slot %u\n", command, index);
+	ret = exword_mu_rpc(command, &argument, sizeof(argument),
+			    response ? &value : NULL,
+			    response ? &rx_len : NULL);
+	if (ret)
 		return ret;
-	}
-	data->stock_pending = NULL;
+
 	if (response) {
-		if (readb(slot + STOCK_MU_SLOT_LENGTH) != sizeof(u32))
-			return -EBADMSG;
-		value = readl(slot + STOCK_MU_SLOT_PAYLOAD);
-		if (value > U8_MAX)
+		if (rx_len != sizeof(u32) || value > U8_MAX)
 			return -EBADMSG;
 		*response = value;
 	}
@@ -436,8 +387,8 @@ static int exword_cpufreq_switch_mode(struct exword_cpufreq *data,
 	if (!hsrun)
 		exword_restore_run_voltage(data);
 	if (data->stock_mu)
-		dev_info(data->dev, "A7 entered %s at %lu kHz\n",
-			 hsrun ? "HSRUN" : "RUN", rate / 1000);
+		dev_dbg(data->dev, "A7 entered %s at %lu kHz\n",
+			hsrun ? "HSRUN" : "RUN", rate / 1000);
 	return 0;
 
 restore_rate:
@@ -477,9 +428,6 @@ static int exword_cpufreq_set_index(struct exword_cpufreq *data,
 	    !clk_is_match(clk_get_parent(arm), data->core) ||
 	    !clk_is_match(clk_get_parent(data->core_mux), spll))
 		return -EBUSY;
-	if (!is_boot && hsrun && data->stock_mu &&
-	    (!policy->governor || strcmp(policy->governor->name, "userspace")))
-		return -EPERM;
 	if (old_rate == rate)
 		return 0;
 	if ((data->vdd || data->stock_mu) && hsrun !=
@@ -576,18 +524,15 @@ static int exword_cpufreq_hsrun_available(struct exword_cpufreq *data)
 static int exword_cpufreq_enable_stock_hsrun(struct exword_cpufreq *data)
 {
 	struct device *dev = data->dev;
-	void __iomem *mu, *pmc0_ctrl;
+	void __iomem *pmc0_ctrl;
 
 	/* The factory transition sets LDOOKDIS before changing the A7 mode. */
 	pmc0_ctrl = devm_ioremap(dev, PMC0_CTRL, sizeof(u32));
-	mu = devm_ioremap(dev, STOCK_MUB_BASE, STOCK_MUB_SR + sizeof(u32));
-	data->stock_slots = devm_ioremap(dev, STOCK_MU_SLOTS_BASE,
-					STOCK_MU_SLOT_COUNT * STOCK_MU_SLOT_SIZE);
-	if (!pmc0_ctrl || !mu || !data->stock_slots)
+	if (!pmc0_ctrl)
 		return -ENOMEM;
 	if (!(readl(pmc0_ctrl) & PMC0_LDOOKDIS))
 		return -EOPNOTSUPP;
-	data->stock_mu = mu;
+	data->stock_mu = true;
 	return 0;
 }
 
@@ -731,7 +676,7 @@ static int exword_cpufreq_probe(struct platform_device *pdev)
 	dev_info(dev, "CPUFreq registered in %s: A7 %lu Hz, NIC0 %lu Hz, %u rates\n",
 		 hsrun ? "HSRUN" : "RUN", boot_rate, nic_rate, count);
 	if (data->stock_mu)
-		dev_info(dev, "experimental HSRUN enabled for manual %lu kHz requests\n",
+		dev_info(dev, "dynamic HSRUN enabled up to %lu kHz (327.7 MHz RUN @ 1.00V <-> HSRUN @ 1.125V)\n",
 			 (data->scg1 ? EXWORD_HSRUN_720_RATE : EXWORD_HSRUN_STOCK_RATE) / 1000);
 	return 0;
 }

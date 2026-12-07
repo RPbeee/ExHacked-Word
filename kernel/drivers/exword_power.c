@@ -22,18 +22,25 @@
  *                                             voltage_now, capacity, capacity_level,
  *                                             technology, raw_adc, battery_type)
  */
+#include <linux/bcd.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
+#include <linux/rtc.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+
+void __weak exword_drm_panel_poweroff(void) { }
+void __weak exword_kbd_prepare_poweroff(void) { }
 
 /* Hardware physical addresses */
 #define RGPIO0_PA        0x4100F000UL /* PTB @ +0x40, PDIR @ +0x50, PTB19 = bit 19 */
@@ -44,19 +51,46 @@
 #define SIM_M4_PA        0x410A3000UL /* SIM_M4 / PMC0 reset control @ +0x00 */
 #define LPADC1_PA        0x410AD000UL
 #define PCC1_PA          0x410B2000UL /* PCC1_ADC1 @ +0xB4 */
-#define MUB_PA           0x40220000UL /* MU_B_CR @ +0x64 */
+#define MUB_PA           0x40220000UL /* MU_B TR2=+0x28, TR3=+0x2C, SR=+0x60, CR=+0x64 */
 #define WDOG1_PA         0x403D0000UL /* A7 Watchdog (fallback reset) */
+#define SCG1_PA          0x403E0000UL /* A7 SCG1 (CSR=+0x10, RCCR=+0x14, HCCR=+0x1C) */
 #define PCC2_PA          0x403F0000UL /* PCC2_WDOG1 @ +0xF4 */
+#define PMC1_PA          0x40400000UL /* A7 PMC1 (+0x14 VLPS ctrl) */
+#define SMC1_PA          0x40410000UL /* A7 SMC1 (PMPROT=+0x08, PMCTRL=+0x10, PMSTAT=+0x18) */
 #define BOOT_SRAM_PA     0x20007000UL /* Casio shared boot magic @ +0x810 (0x20007810) */
+
+/* M4 MU channel 2 RPC shared slot pool (0x2f028000, 32 x 72-byte slots) */
+#define MU_SLOTS_PA      0x2F028000UL
+#define MU_SLOT_COUNT    32u
+#define MU_SLOT_SIZE     72u
+#define MU_SLOT_STATUS   4u
+#define MU_SLOT_OWNER    8u
+#define MU_SLOT_LENGTH   9u
+#define MU_SLOT_CHANNEL  10u
+#define MU_SLOT_FLAGS    11u
+#define MU_SLOT_PAYLOAD  12u
+#define MU_SLOT_FREE     0xFFu
+#define MU_CMD_POWEROFF  0x8003u
+#define MU_CMD_PMIC_SET  0xA804u
+#define MU_CMD_RTC_SET   0xB003u
+#define MU_CMD_RTC_GET   0xB004u
 
 #define BOOT_MAGIC_OFF   0x810u
 #define BOOT_MAGIC_NORM  0x0000CA00u  /* Normal Casio EX-word boot */
 #define BOOT_MAGIC_TEST  0x0000CA07u  /* Direct boot into TEST MENU (no key combo!) */
 #define PCC0_WDOG0_OFF   0xA8u
 #define PCC2_WDOG1_OFF   0xF4u
+#define MUB_TR2_OFF      0x28u
+#define MUB_TR3_OFF      0x2Cu
+#define MUB_SR_OFF       0x60u
 #define MUB_CR_OFF       0x64u
+#define MUB_SR_TE3       BIT(20)
+#define MUB_SR_TE2       BIT(21)
+#define MUB_POWEROFF_MAGIC 0x40CA55AAu
 
+#define PTB_PCOR_OFF     0x48u
 #define PTB_PDIR_OFF     0x50u
+#define PTB11_BL_BIT     BIT(11)
 #define PTB12_MUX_OFF    0xB0u
 #define PCC1_ADC1_OFF    0xB4u
 
@@ -118,11 +152,15 @@ struct exword_power {
 	void __iomem *sim_m4;
 	void __iomem *mub;
 	void __iomem *wdog1;
+	void __iomem *scg1;
 	void __iomem *pcc2;
+	void __iomem *pmc1;
+	void __iomem *smc1;
 	void __iomem *boot_sram;
 
 	struct power_supply *psy_batt;
 	struct power_supply *psy_usb;
+	struct rtc_device *rtc;
 	struct notifier_block restart_nb;
 	struct delayed_work poll_work;
 	struct mutex lock;
@@ -542,6 +580,242 @@ static struct attribute *exword_batt_attrs[] = {
 };
 ATTRIBUTE_GROUPS(exword_batt);
 
+static DEFINE_MUTEX(exword_mu_lock);
+static void __iomem *exword_mu_regs;
+static void __iomem *exword_mu_slots;
+static void __iomem *exword_mu_pending;
+static struct exword_power *exword_power_instance;
+
+/*
+ * Serialized M4 MU channel 2 slot RPC shared by RTC (0xB003/0xB004),
+ * CPUFreq PMIC voltage control (0x9803/0xA804), and poweroff.
+ */
+int exword_mu_rpc(u16 command, const void *tx, u8 tx_len,
+		  void *rx, u8 *rx_len);
+int exword_mu_rpc(u16 command, const void *tx, u8 tx_len,
+		  void *rx, u8 *rx_len)
+{
+	void __iomem *slot = NULL;
+	unsigned int index;
+	u32 status;
+	u8 owner, out_len, i;
+	int ret;
+
+	if (tx_len > MU_SLOT_SIZE - MU_SLOT_PAYLOAD - 4)
+		return -EINVAL;
+
+	mutex_lock(&exword_mu_lock);
+
+	if (!exword_mu_regs) {
+		exword_mu_regs = ioremap(MUB_PA, SZ_4K);
+		exword_mu_slots = ioremap(MU_SLOTS_PA, MU_SLOT_COUNT * MU_SLOT_SIZE);
+		if (!exword_mu_regs || !exword_mu_slots) {
+			mutex_unlock(&exword_mu_lock);
+			return -ENOMEM;
+		}
+	}
+
+	if (exword_mu_pending) {
+		if (readb(exword_mu_pending + MU_SLOT_OWNER) != MU_SLOT_FREE) {
+			mutex_unlock(&exword_mu_lock);
+			return -EBUSY;
+		}
+		exword_mu_pending = NULL;
+	}
+
+	ret = readl_poll_timeout(exword_mu_regs + MUB_SR_OFF, status,
+				 status & MUB_SR_TE2, 100, 500000);
+	if (ret) {
+		mutex_unlock(&exword_mu_lock);
+		return ret;
+	}
+
+	for (index = 0; index < MU_SLOT_COUNT; index++) {
+		void __iomem *cand = exword_mu_slots + index * MU_SLOT_SIZE;
+
+		if (readb(cand + MU_SLOT_OWNER) == MU_SLOT_FREE) {
+			slot = cand;
+			break;
+		}
+	}
+	if (!slot) {
+		mutex_unlock(&exword_mu_lock);
+		return -ENOSPC;
+	}
+
+	writeb(0, slot + MU_SLOT_OWNER);
+	writel(0, slot + MU_SLOT_STATUS);
+	writeb(2, slot + MU_SLOT_CHANNEL);
+	writeb(5, slot + MU_SLOT_FLAGS);
+	writel(BIT(16) | command, slot + MU_SLOT_PAYLOAD);
+	if (tx && tx_len) {
+		const u8 *src = tx;
+
+		for (i = 0; i < tx_len; i++)
+			writeb(src[i], slot + MU_SLOT_PAYLOAD + 4 + i);
+		out_len = 4 + max_t(u8, tx_len, 4);
+	} else {
+		writel(0, slot + MU_SLOT_PAYLOAD + 4);
+		out_len = 8;
+	}
+	writeb(out_len, slot + MU_SLOT_LENGTH);
+	wmb();
+
+	exword_mu_pending = slot;
+	writel(index, exword_mu_regs + MUB_TR2_OFF);
+
+	ret = readb_poll_timeout(slot + MU_SLOT_OWNER, owner,
+				 owner == MU_SLOT_FREE, 100, 500000);
+	if (ret) {
+		pr_err("exword-mu: M4 timeout for cmd 0x%04x (slot %u)\n", command, index);
+		mutex_unlock(&exword_mu_lock);
+		return ret;
+	}
+	exword_mu_pending = NULL;
+	rmb();
+
+	if (rx && rx_len) {
+		u8 rlen = readb(slot + MU_SLOT_LENGTH);
+		u8 copy = min(rlen, *rx_len);
+		u8 *dst = rx;
+
+		for (i = 0; i < copy; i++)
+			dst[i] = readb(slot + MU_SLOT_PAYLOAD + i);
+		*rx_len = rlen;
+	}
+
+	mutex_unlock(&exword_mu_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(exword_mu_rpc);
+
+/* ---------------- Battery-backed PMIC RTC via M4 MU (0xB004 / 0xB003) ---------------- */
+
+static int exword_rtc_read_time(struct device *dev, struct rtc_time *tm)
+{
+	u8 buf[8] = { 0 };
+	u8 len = sizeof(buf);
+	int year, ret;
+
+	ret = exword_mu_rpc(MU_CMD_RTC_GET, NULL, 0, buf, &len);
+	if (ret)
+		return ret;
+	if (len < 7)
+		return -EIO;
+
+	tm->tm_sec  = bcd2bin(buf[0] & 0x7f);
+	tm->tm_min  = bcd2bin(buf[1] & 0x7f);
+	tm->tm_hour = bcd2bin(buf[2] & 0x3f);
+	tm->tm_mday = bcd2bin(buf[3] & 0x3f);
+	tm->tm_mon  = bcd2bin(buf[4] & 0x1f) - 1;
+	year = bcd2bin(buf[6]) * 100 + bcd2bin(buf[5]);
+	tm->tm_year = year - 1900;
+
+	return rtc_valid_tm(tm);
+}
+
+static int exword_rtc_set_time(struct device *dev, struct rtc_time *tm)
+{
+	u8 tx[6];
+	int year = tm->tm_year + 1900;
+
+	if (year < 2000 || year > 2099)
+		return -EINVAL;
+
+	tx[0] = bin2bcd(tm->tm_sec);
+	tx[1] = bin2bcd(tm->tm_min);
+	tx[2] = bin2bcd(tm->tm_hour);
+	tx[3] = bin2bcd(tm->tm_mday);
+	tx[4] = bin2bcd(tm->tm_mon + 1);
+	tx[5] = bin2bcd(year - 2000);
+
+	return exword_mu_rpc(MU_CMD_RTC_SET, tx, sizeof(tx), NULL, NULL);
+}
+
+static const struct rtc_class_ops exword_rtc_ops = {
+	.read_time = exword_rtc_read_time,
+	.set_time  = exword_rtc_set_time,
+};
+
+/* ---------------- Hardware Poweroff (Casio VLPS + MU_B_TR3 0x40CA55AA) ---------------- */
+
+static void exword_power_off(void)
+{
+	struct exword_power *ep = exword_power_instance;
+	u32 pmctrl, val, zero = 0, one = 1;
+	int i;
+
+	pr_emerg("exword-power: shutting down system via M4 VLLS poweroff...\n");
+
+	/* 1. Turn off backlight and put LCD panel into sleep */
+	exword_drm_panel_poweroff();
+	if (ep && ep->rgpio0)
+		writel_relaxed(PTB11_BL_BIT, ep->rgpio0 + PTB_PCOR_OFF);
+
+	/* 2. Stop Linux kbd polling and restore M4 Power-button wakeup IRQ (PTB2/PTB6) */
+	exword_kbd_prepare_poweroff();
+
+	if (!ep || !ep->smc1 || !ep->pmc1 || !ep->mub)
+		goto halt;
+
+	/*
+	 * 3. i.MX 7ULP SMC1 forbids entering VLLS directly from HSRUN.
+	 *    Drop A7 onto 48 MHz FIRC, enter RUN, and lower PMIC A7 voltage.
+	 */
+	if ((readl(ep->smc1 + 0x18) & 0xffu) == 0x80u && ep->scg1) {
+		val = (readl(ep->scg1 + 0x1C) & ~GENMASK(27, 24)) | (3u << 24);
+		writel(val, ep->scg1 + 0x1C); /* HCCR -> FIRC */
+		for (i = 0; i < 10000; i++) {
+			if (((readl(ep->scg1 + 0x10) >> 24) & 0xfu) == 3u)
+				break;
+			udelay(1);
+		}
+		val = (readl(ep->scg1 + 0x14) & ~GENMASK(27, 24)) | (3u << 24);
+		writel(val, ep->scg1 + 0x14); /* RCCR -> FIRC */
+
+		pmctrl = readl(ep->smc1 + 0x10) & ~GENMASK(6, 5);
+		writel(pmctrl, ep->smc1 + 0x10); /* RUNM = 0 (RUN) */
+		for (i = 0; i < 10000; i++) {
+			if ((readl(ep->smc1 + 0x18) & 0xffu) == 0x01u)
+				break;
+			udelay(1);
+		}
+		exword_mu_rpc(MU_CMD_PMIC_SET, &zero, sizeof(zero), NULL, NULL);
+	}
+
+	/*
+	 * 4. Request full Casio M4 power-off (MU cmd 0x8003, arg=1 = Power key wake):
+	 *    M4 main loop (0x1ffe24ac -> 0x1ffe2040) waits until A7 reaches VLLS
+	 *    (MU_A_SR[6:5] == 3), then cuts A7 PMIC power rails, arms LLWU0 for
+	 *    PTB6 Power button, and enters M4 deep sleep.
+	 */
+	exword_mu_rpc(MU_CMD_POWEROFF, &one, sizeof(one), NULL, NULL);
+
+	/*
+	 * 5. Put A7 into VLLS (exact Casio 0x114118c..0x11411b4: PMC1+0x14|=BIT(28),
+	 *    SMC1_STOPCTRL=0, SMC1_PMCTRL=4 STOPM=VLLS -> MU_A_SR[6:5] == 3).
+	 */
+	local_irq_disable();
+
+	val = readl(ep->pmc1 + 0x14) | BIT(28);
+	writel(val, ep->pmc1 + 0x14);
+	(void)readl(ep->pmc1 + 0x14);
+
+	writel(0u, ep->smc1 + 0x14); /* STOPCTRL: VLLS0 */
+	writel(4u, ep->smc1 + 0x10); /* PMCTRL: STOPM = 4 (VLLS) */
+	(void)readl(ep->smc1 + 0x10);
+	dsb();
+	isb();
+
+halt:
+	local_irq_disable();
+	for (;;) {
+		dsb();
+		wfi();
+		isb();
+	}
+}
+
 /* ---------------- Hardware Reset (WDOG0 + Casio 0x20007810 boot magic) ---------------- */
 
 static void exword_fire_wdog(void __iomem *wdog)
@@ -688,7 +962,10 @@ static int exword_power_probe(struct platform_device *pdev)
 	ep->sim_m4    = devm_ioremap(&pdev->dev, SIM_M4_PA, SZ_4K);
 	ep->mub       = devm_ioremap(&pdev->dev, MUB_PA, SZ_4K);
 	ep->wdog1     = devm_ioremap(&pdev->dev, WDOG1_PA, SZ_4K);
+	ep->scg1      = devm_ioremap(&pdev->dev, SCG1_PA, SZ_4K);
 	ep->pcc2      = devm_ioremap(&pdev->dev, PCC2_PA, SZ_4K);
+	ep->pmc1      = devm_ioremap(&pdev->dev, PMC1_PA, SZ_4K);
+	ep->smc1      = devm_ioremap(&pdev->dev, SMC1_PA, SZ_4K);
 	ep->boot_sram = devm_ioremap(&pdev->dev, BOOT_SRAM_PA, SZ_4K);
 	if (!ep->rgpio0 || !ep->iomuxc0 || !ep->lpadc1 || !ep->pcc1)
 		return -ENOMEM;
@@ -715,6 +992,23 @@ static int exword_power_probe(struct platform_device *pdev)
 		return PTR_ERR(ep->psy_batt);
 
 	platform_set_drvdata(pdev, ep);
+	exword_power_instance = ep;
+	pm_power_off = exword_power_off;
+
+	ep->rtc = devm_rtc_allocate_device(&pdev->dev);
+	if (!IS_ERR(ep->rtc)) {
+		ep->rtc->ops = &exword_rtc_ops;
+		ep->rtc->range_min = RTC_TIMESTAMP_BEGIN_2000;
+		ep->rtc->range_max = RTC_TIMESTAMP_END_2099;
+		ret = devm_rtc_register_device(ep->rtc);
+		if (ret) {
+			dev_warn(&pdev->dev, "RTC registration failed: %d\n", ret);
+			ep->rtc = NULL;
+		}
+	} else {
+		dev_warn(&pdev->dev, "RTC allocation failed: %ld\n", PTR_ERR(ep->rtc));
+		ep->rtc = NULL;
+	}
 
 	ep->restart_nb.notifier_call = exword_restart_handler;
 	ep->restart_nb.priority = 200;
@@ -725,9 +1019,10 @@ static int exword_power_probe(struct platform_device *pdev)
 	schedule_delayed_work(&ep->poll_work, msecs_to_jiffies(POLL_INTERVAL_MS));
 
 	dev_info(&pdev->dev,
-		 "EX-word power ready: usb=%d batt_present=%d adc10=%u (%dmV, %d%%)\n",
+		 "EX-word power ready: usb=%d batt_present=%d adc10=%u (%dmV, %d%%) smc1_pmprot=0x%08x\n",
 		 ep->usb_online ? 1 : 0, ep->batt_present ? 1 : 0,
-		 ep->raw_adc10, ep->voltage_uv / 1000, ep->capacity);
+		 ep->raw_adc10, ep->voltage_uv / 1000, ep->capacity,
+		 ep->smc1 ? readl(ep->smc1 + 0x08) : 0u);
 	return 0;
 }
 
@@ -735,6 +1030,9 @@ static void exword_power_remove(struct platform_device *pdev)
 {
 	struct exword_power *ep = platform_get_drvdata(pdev);
 
+	if (pm_power_off == exword_power_off)
+		pm_power_off = NULL;
+	exword_power_instance = NULL;
 	unregister_restart_handler(&ep->restart_nb);
 	cancel_delayed_work_sync(&ep->poll_work);
 }
