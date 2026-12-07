@@ -21,7 +21,7 @@
 | **CPU 周波数制御** | i.MX 7ULP Cortex-A7 (`SCG1` / `SMC1` / `PMC1`) | `/sys/devices/system/cpu/cpufreq` 最大 678 MHz（実験 720 MHz, 起動時自動設定可）([exword_cpufreq.c](kernel/drivers/exword_cpufreq.c)) |
 | **バッテリー / USB 電源** | `LPADC1` CH13 (`PTB12`, 単3×2本 アルカリ/Ni-MH) + `PTB19` VBUS | `/sys/class/power_supply/exword-{battery,usb}` ([exword_power.c](kernel/drivers/exword_power.c)) |
 | **オーディオ (ALSA)** | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` + `SEMA42_0 GATE0` M4 覚醒ロック | `hw:0,0` / スピーカー・イヤホン自動切替 / 16 段階音量 / MP3 再生 ([exword_audio.c](kernel/drivers/exword_audio.c)) |
-| **GUI デスクトップ (実験)** | Xorg (`modesetting` + `Glamor`) + `i3wm` + `i3bar` (リアルタイム FPS) | Vivante GC600 ハードウェア描画 (`glxgears` ~23 FPS / 2D 最大 100 FPS 追従) ([config/x11/](config/x11/)) |
+| **GUI デスクトップ (実験)** | Xorg (`modesetting` + `Glamor`, `DefaultDepth 16` RGB565 ネイティブ) + `i3wm` + `i3bar` | Vivante GC600 ハードウェア描画 (`glxgears` ~43 FPS / `mpv` 24 fps 再生 / 2D 最大 100 FPS) ([config/x11/](config/x11/)) |
 
 > **安全設計**: 内蔵 eMMC（`uSDHC1`）は Device Tree で意図的に無効化し、ATWINC1500 の内部 SPI フラッシュ（純正ファームウェア / Wi-Fi 認証情報）にも一切書き込みません。電源を入れ直せばいつでも純正の電子辞書としてそのまま起動します。
 

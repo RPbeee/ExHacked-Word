@@ -248,7 +248,8 @@ X11 (`i3wm`) から Vivante GC600 を直接使うため、従来の `exword_fb.c
 - **遭遇した主なデバッグ事例**:
   1. **ARMv7 `atomic64_t` アライメントパニック**: `framebuffer_alloc()` が確保する `info->par` は 4 バイト境界のため、64-bit アトミック命令（`ldrexd`/`strexd`）が最初の 1 フレーム目で Alignment Fault を発生。32-bit `atomic_t` へ修正。
   2. **`Glamor` の GLES 2.0 フォールバックと `i3bar` 文字欠け**: Vivante GC600 は標準で OpenGL 2.0 通知のため `Glamor` が GLES 2.0 へ落ちて `depth 8` FBO 未対応となり Pango/Cairo の `A8` 文字が消失。`~/.xserverrc` で `MESA_GL_VERSION_OVERRIDE=2.1` を指定し、`i3bar` を X11 コアのビットマップフォントに変更して解決。
-  3. **タイル→リニア Resolve 遅延による残像**: `ETNA_MESA_DEBUG=no_ts,flush_all` で残像は消えるが描画ごとに同期フラッシュして 9 FPS へ低下。代わりに **`ETNA_MESA_DEBUG=no_ts,linear_pe`**（Pixel Engine 直接リニア出力＋Tile Status 無効化）としたところ、**残像ゼロ・`glxgears` ~23 FPS・スタイラス追従最大 100 FPS** を両立できました。
+  3. **タイル→リニア Resolve 遅延による残像**: `ETNA_MESA_DEBUG=no_ts,flush_all` で残像は消えるが描画ごとに同期フラッシュして 9 FPS へ低下。代わりに **`ETNA_MESA_DEBUG=no_ts,linear_pe`**（Pixel Engine 直接リニア出力＋Tile Status 無効化）としたところ、**残像ゼロ・スタイラス追従最大 100 FPS** を両立できました。
+  4. **ネイティブ RGB565 (`DefaultDepth 16`)＋ゼロコピー最適化**: プロファイリングの結果、FlexBus 生帯域は Casio 純正 `FB_CSCR0=0x004c07c0`（`WS=1, BSTW=0`, 23.2 MB/s = 全画面 35.7 ms）が HX8398 パネルの電気的上限である一方、Depth 24 (`XRGB8888`) では WC 読込 7.7 ms＋RGB565 変換 5.5 ms＋`stage` コピー 1.0 ms の計 ~14.2 ms を CPU が消費していた。Xorg を **`DefaultDepth 16` (RGB565 ネイティブ)** に切り替え、`exword_drm.c` にカーソル非重複時のゼロコピー転送を導入した結果、**`glxgears` が 25 FPS → 42〜43 FPS (+70%)**、`mpv --vo=gpu`（480×270 @ 24 fps）が **ドロップ 1/72（実測 23.7 FPS）** まで高速化しました。
 
 ---
 

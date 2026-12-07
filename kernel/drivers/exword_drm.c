@@ -51,10 +51,15 @@
 extern void exword_lcdcon_handover(void);
 
 #define EXWORD_RGPIO1_PA	0x400F0000UL
+#define EXWORD_FLEXBUS_PA	0x40100000UL
 #define EXWORD_LCD_PA		0xB0000000UL
 #define RGPIO1_PSOR_OFF		0x04u
 #define RGPIO1_PCOR_OFF		0x08u
 #define DC_BIT			0x00010000u
+
+#define FB_CSCR0_OFF		0x08u
+#define FB_CSCR_WS_MASK		0x0000FC00u
+#define FB_CSCR_BSTW		0x00000008u
 
 #define LCD_W			864u
 #define LCD_H			480u
@@ -77,7 +82,10 @@ struct exword_drm_dev {
 	struct drm_display_mode mode;
 
 	void __iomem *gpio1;
+	void __iomem *flexbus;
 	void __iomem *lcd;
+	u32 orig_cscr0;
+	u32 fast_cscr0;
 
 	/* Cached RGB565 buffers */
 	u8 *primary_buf;	/* Clean primary plane RGB565 (without cursor) */
@@ -126,6 +134,7 @@ static inline void lcd_data16(struct exword_drm_dev *exdev, u16 d)
 }
 
 static void lcd_push_rect_words(struct exword_drm_dev *exdev,
+				const u8 *src_buf,
 				unsigned int wx0, unsigned int wx1,
 				unsigned int y0, unsigned int y1)
 {
@@ -160,18 +169,38 @@ static void lcd_push_rect_words(struct exword_drm_dev *exdev,
 
 	lcd_cmd(exdev, 0x2C);
 
+	if (exdev->flexbus && exdev->fast_cscr0 != exdev->orig_cscr0) {
+		dsb();
+		writel(exdev->fast_cscr0, exdev->flexbus + FB_CSCR0_OFF);
+		dsb();
+	}
+
 	if (wx0 == 0 && wx1 == LCD_WORDS) {
-		const u32 *src = (const u32 *)(exdev->stage + y0 * LCD_STRIDE);
+		const u32 *src = (const u32 *)(src_buf + y0 * LCD_STRIDE);
 		unsigned int total = (y1 - y0) * LCD_WORDS;
 
 		writesl(exdev->lcd, src, total);
+		if (exdev->flexbus && exdev->fast_cscr0 != exdev->orig_cscr0) {
+			dsb();
+			writel(exdev->orig_cscr0, exdev->flexbus + FB_CSCR0_OFF);
+			dsb();
+		}
 		memcpy(exdev->shadow + y0 * LCD_STRIDE, src, total * sizeof(u32));
 	} else {
 		for (y = y0; y < y1; y++) {
-			const u32 *src = (const u32 *)(exdev->stage + y * LCD_STRIDE) + wx0;
-			u32 *dst = (u32 *)(exdev->shadow + y * LCD_STRIDE) + wx0;
+			const u32 *src = (const u32 *)(src_buf + y * LCD_STRIDE) + wx0;
 
 			writesl(exdev->lcd, src, wwords);
+		}
+		if (exdev->flexbus && exdev->fast_cscr0 != exdev->orig_cscr0) {
+			dsb();
+			writel(exdev->orig_cscr0, exdev->flexbus + FB_CSCR0_OFF);
+			dsb();
+		}
+		for (y = y0; y < y1; y++) {
+			const u32 *src = (const u32 *)(src_buf + y * LCD_STRIDE) + wx0;
+			u32 *dst = (u32 *)(exdev->shadow + y * LCD_STRIDE) + wx0;
+
 			memcpy(dst, src, wwords * sizeof(u32));
 		}
 	}
@@ -246,6 +275,10 @@ static void exword_flush_dirty_locked(struct exword_drm_dev *exdev)
 	unsigned int gap = 0;
 	ktime_t t0;
 
+	const u8 *src_buf;
+	bool cursor_hit = false;
+	unsigned int cx0 = 0, cx1 = 0, cy0 = 0, cy1 = 0;
+
 	if (!exdev->has_dirty)
 		return;
 
@@ -262,50 +295,57 @@ static void exword_flush_dirty_locked(struct exword_drm_dev *exdev)
 	wx0_c = x0 / 2u;
 	wx1_c = x1 / 2u;
 
-	/* 1. Copy clean primary RGB565 pixels into stage inside dirty_rect */
-	{
-		size_t row_bytes = (x1 - x0) * 2u;
-
-		for (y = y0; y < y1; y++) {
-			memcpy(exdev->stage + y * LCD_STRIDE + x0 * 2u,
-			       exdev->primary_buf + y * LCD_STRIDE + x0 * 2u,
-			       row_bytes);
-		}
+	if (exdev->cursor_visible) {
+		cx0 = max(x0, (unsigned int)max(0, exdev->cursor_dst.x1));
+		cx1 = min(x1, (unsigned int)min((int)LCD_W, exdev->cursor_dst.x2));
+		cy0 = max(y0, (unsigned int)max(0, exdev->cursor_dst.y1));
+		cy1 = min(y1, (unsigned int)min((int)LCD_H, exdev->cursor_dst.y2));
+		cursor_hit = (cx1 > cx0 && cy1 > cy0);
 	}
 
-	/* 2. Alpha-blend hardware cursor plane if it intersects dirty_rect */
-	if (exdev->cursor_visible) {
-		unsigned int cx0 = max(x0, (unsigned int)max(0, exdev->cursor_dst.x1));
-		unsigned int cx1 = min(x1, (unsigned int)min((int)LCD_W, exdev->cursor_dst.x2));
-		unsigned int cy0 = max(y0, (unsigned int)max(0, exdev->cursor_dst.y1));
-		unsigned int cy1 = min(y1, (unsigned int)min((int)LCD_H, exdev->cursor_dst.y2));
+	if (cursor_hit) {
+		/* Copy primary into stage and blend cursor inside dirty_rect */
+		size_t row_bytes = (x1 - x0) * 2u;
+		unsigned int cx, cy;
 
-		if (cx1 > cx0 && cy1 > cy0) {
-			unsigned int cx, cy;
-
-			for (cy = cy0; cy < cy1; cy++) {
-				u32 sy = exdev->cursor_src_y + (cy - exdev->cursor_dst.y1);
-				u16 *dst_row = (u16 *)(exdev->stage + cy * LCD_STRIDE);
-
-				if (sy >= exdev->cursor_h)
-					continue;
-				for (cx = cx0; cx < cx1; cx++) {
-					u32 sx = exdev->cursor_src_x + (cx - exdev->cursor_dst.x1);
-					u32 argb;
-
-					if (sx >= exdev->cursor_w)
-						continue;
-					argb = exdev->cursor_argb[sy * CURSOR_MAX_W + sx];
-					if (argb >> 24)
-						dst_row[cx] = blend_argb_over_rgb565(argb, dst_row[cx]);
-				}
+		if (x0 == 0 && x1 == LCD_W) {
+			memcpy(exdev->stage + y0 * LCD_STRIDE,
+			       exdev->primary_buf + y0 * LCD_STRIDE,
+			       (y1 - y0) * LCD_STRIDE);
+		} else {
+			for (y = y0; y < y1; y++) {
+				memcpy(exdev->stage + y * LCD_STRIDE + x0 * 2u,
+				       exdev->primary_buf + y * LCD_STRIDE + x0 * 2u,
+				       row_bytes);
 			}
 		}
+
+		for (cy = cy0; cy < cy1; cy++) {
+			u32 sy = exdev->cursor_src_y + (cy - exdev->cursor_dst.y1);
+			u16 *dst_row = (u16 *)(exdev->stage + cy * LCD_STRIDE);
+
+			if (sy >= exdev->cursor_h)
+				continue;
+			for (cx = cx0; cx < cx1; cx++) {
+				u32 sx = exdev->cursor_src_x + (cx - exdev->cursor_dst.x1);
+				u32 argb;
+
+				if (sx >= exdev->cursor_w)
+					continue;
+				argb = exdev->cursor_argb[sy * CURSOR_MAX_W + sx];
+				if (argb >> 24)
+					dst_row[cx] = blend_argb_over_rgb565(argb, dst_row[cx]);
+			}
+		}
+		src_buf = exdev->stage;
+	} else {
+		/* Zero-copy fast path: push directly from primary_buf */
+		src_buf = exdev->primary_buf;
 	}
 
-	/* 3. Diff stage against shadow and push tight changed rects over FlexBus */
+	/* 3. Diff src_buf against shadow and push tight changed rects over FlexBus */
 	for (y = y0; y < y1; y++) {
-		const u32 *src = (const u32 *)(exdev->stage + y * LCD_STRIDE);
+		const u32 *src = (const u32 *)(src_buf + y * LCD_STRIDE);
 		const u32 *shd = (const u32 *)(exdev->shadow + y * LCD_STRIDE);
 		unsigned int lx0, lx1;
 
@@ -314,7 +354,7 @@ static void exword_flush_dirty_locked(struct exword_drm_dev *exdev)
 			if (in_band) {
 				gap++;
 				if (gap > LCD_BAND_SPLIT_GAP) {
-					lcd_push_rect_words(exdev, band_wx0, band_wx1,
+					lcd_push_rect_words(exdev, src_buf, band_wx0, band_wx1,
 							    band_y0, band_y1);
 					lines_pushed += band_y1 - band_y0;
 					in_band = false;
@@ -351,7 +391,7 @@ static void exword_flush_dirty_locked(struct exword_drm_dev *exdev)
 	}
 
 	if (in_band) {
-		lcd_push_rect_words(exdev, band_wx0, band_wx1, band_y0, band_y1);
+		lcd_push_rect_words(exdev, src_buf, band_wx0, band_wx1, band_y0, band_y1);
 		lines_pushed += band_y1 - band_y0;
 	}
 
@@ -433,12 +473,25 @@ static void exword_primary_atomic_update(struct drm_plane *plane,
 		for (y = y0; y < y1; y++) {
 			const u32 *s = exdev->rowbuf;
 			u32 *d = (u32 *)(exdev->primary_buf + y * LCD_STRIDE + x0 * 2u);
+			unsigned int n4 = count & ~3u;
 
 			memcpy(exdev->rowbuf,
 			       src_base + y * fb->pitches[0] + x0 * 4u,
 			       row_bytes);
 
-			for (i = 0; i < count; i += 2) {
+			for (i = 0; i < n4; i += 4) {
+				u32 a = s[0], b = s[1], c = s[2], e = s[3];
+				u32 p0 = ((a >> 8) & 0xF800u) | ((a >> 5) & 0x07E0u) | ((a >> 3) & 0x001Fu);
+				u32 p1 = ((b >> 8) & 0xF800u) | ((b >> 5) & 0x07E0u) | ((b >> 3) & 0x001Fu);
+				u32 p2 = ((c >> 8) & 0xF800u) | ((c >> 5) & 0x07E0u) | ((c >> 3) & 0x001Fu);
+				u32 p3 = ((e >> 8) & 0xF800u) | ((e >> 5) & 0x07E0u) | ((e >> 3) & 0x001Fu);
+
+				d[0] = p0 | (p1 << 16);
+				d[1] = p2 | (p3 << 16);
+				d += 2;
+				s += 4;
+			}
+			for (; i < count; i += 2) {
 				u32 p0 = xrgb8888_to_rgb565(s[0]);
 				u32 p1 = xrgb8888_to_rgb565(s[1]);
 
@@ -704,8 +757,40 @@ static ssize_t fb_stats_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(fb_stats);
 
+static ssize_t fb_cscr_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct exword_drm_dev *exdev = dev_get_drvdata(dev);
+
+	if (!exdev || !exdev->flexbus)
+		return -ENODEV;
+	return sysfs_emit(buf, "0x%08x (cmd=0x%08x)\n",
+			  exdev->fast_cscr0, exdev->orig_cscr0);
+}
+
+static ssize_t fb_cscr_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct exword_drm_dev *exdev = dev_get_drvdata(dev);
+	u32 val;
+	int ret;
+
+	if (!exdev || !exdev->flexbus)
+		return -ENODEV;
+	ret = kstrtou32(buf, 0, &val);
+	if (ret)
+		return ret;
+	mutex_lock(&exdev->bus_lock);
+	exdev->fast_cscr0 = val;
+	mutex_unlock(&exdev->bus_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(fb_cscr);
+
 static struct attribute *exword_drm_attrs[] = {
 	&dev_attr_fb_stats.attr,
+	&dev_attr_fb_cscr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(exword_drm);
@@ -729,10 +814,22 @@ static int exword_drm_probe(struct platform_device *pdev)
 	drm = &exdev->drm;
 	mutex_init(&exdev->bus_lock);
 
-	exdev->gpio1 = devm_ioremap(dev, EXWORD_RGPIO1_PA, SZ_4K);
-	exdev->lcd   = devm_ioremap(dev, EXWORD_LCD_PA, SZ_4K);
+	exdev->gpio1   = devm_ioremap(dev, EXWORD_RGPIO1_PA, SZ_4K);
+	exdev->flexbus = devm_ioremap(dev, EXWORD_FLEXBUS_PA, SZ_4K);
+	exdev->lcd     = devm_ioremap(dev, EXWORD_LCD_PA, SZ_4K);
 	if (!exdev->gpio1 || !exdev->lcd)
 		return -ENOMEM;
+
+	/*
+	 * Casio stock FB_CSCR0 (0x004c07c0: WS=1, BSTW=0, 23.2 MB/s) is already
+	 * at the physical timing limit of the HX8398 MIPI-DBI panel (BSTW=1 drops
+	 * every 2nd WR strobe; WS=0 causes RGB565 bit errors). Keep stock timing
+	 * by default while allowing experimental overrides via fb_cscr sysfs.
+	 */
+	if (exdev->flexbus) {
+		exdev->orig_cscr0 = readl(exdev->flexbus + FB_CSCR0_OFF);
+		exdev->fast_cscr0 = exdev->orig_cscr0;
+	}
 
 	exdev->primary_buf = vzalloc(LCD_FB_SIZE);
 	exdev->stage       = vzalloc(LCD_FB_SIZE);
@@ -812,7 +909,7 @@ static int exword_drm_probe(struct platform_device *pdev)
 	/* Take over FlexBus LCD cleanly from early exword_lcdcon */
 	exword_lcdcon_handover();
 	mutex_lock(&exdev->bus_lock);
-	lcd_push_rect_words(exdev, 0, LCD_WORDS, 0, LCD_H);
+	lcd_push_rect_words(exdev, exdev->primary_buf, 0, LCD_WORDS, 0, LCD_H);
 	mutex_unlock(&exdev->bus_lock);
 
 	platform_set_drvdata(pdev, exdev);
@@ -823,7 +920,8 @@ static int exword_drm_probe(struct platform_device *pdev)
 
 	drm_fbdev_dma_setup(drm, 16);
 
-	dev_info(dev, "EX-word 864x480 FlexBus MIPI-DBI DRM/KMS ready (primary + 64x64 cursor plane)\n");
+	dev_info(dev, "EX-word 864x480 FlexBus DRM/KMS ready (cmd=0x%08x burst=0x%08x, primary + 64x64 cursor)\n",
+		 exdev->orig_cscr0, exdev->fast_cscr0);
 	return 0;
 
 err_free_bufs:
