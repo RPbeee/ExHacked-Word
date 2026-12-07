@@ -21,7 +21,7 @@
 | **CPU 周波数・省電力制御** | i.MX 7ULP Cortex-A7 (`SCG1` / `SMC1` / `PMC1`) | `327.7 MHz @ 1.00V` (RUN `powersave`/`ondemand`) ↔ `475.2 MHz` ↔ `720 MHz @ 1.125V` (HSRUN), `cpu-mode` ([exword_cpufreq.c](kernel/drivers/exword_cpufreq.c)) |
 | **電源 / RTC / 再起動 / シャットダウン** | `LPADC1` CH13 電池監視 + `PTB19` VBUS + PMIC `0x4B` 内蔵 RTC (M4 MU `0xB004`/`0xB003`) + `WDOG0` リセット + M4 VLLS `poweroff` (`0x8003`) | `/sys/class/power_supply/exword-{battery,usb}`, `/dev/rtc0` (`hwclock`), `reboot` / `reboot-test` / `poweroff`（電源ボタン復帰対応）([exword_power.c](kernel/drivers/exword_power.c)) |
 | **オーディオ (ALSA)** | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` + `SEMA42_0 GATE0` M4 覚醒ロック | `hw:0,0` / スピーカー・イヤホン自動切替 / 16 段階音量 / MP3 再生 ([exword_audio.c](kernel/drivers/exword_audio.c)) |
-| **GUI デスクトップ (実験)** | Xorg (`modesetting` + `Glamor`, `DefaultDepth 16` RGB565 ネイティブ) + `i3wm` + `i3bar` | Vivante GC600 ハードウェア描画 (`glxgears` ~43 FPS / `mpv` 24 fps 再生 / 2D 最大 100 FPS) ([config/x11/](config/x11/)) |
+| **GUI デスクトップ (実験)** | Xorg + `i3wm` + `i3bar` (`DefaultDepth 16` RGB565 ネイティブ)<br>標準: `modesetting`+`Glamor` (GC600) / **デュアルGPU**: `armada`+`etnadrm_gpu` (**GC320 2D+Xv** & **GC600 3D DRI3**) | GC320 2D+`mpv --vo=xv` 24fps 0ドロップ・Xorg 省メモリ化 / GC600 3D OpenGL 2.1 同時稼働 ([config/x11/](config/x11/)) |
 
 > **安全設計**: 内蔵 eMMC（`uSDHC1`）は Device Tree で意図的に無効化し、ATWINC1500 の内部 SPI フラッシュ（純正ファームウェア / Wi-Fi 認証情報）にも一切書き込みません。電源を入れ直せばいつでも純正の電子辞書としてそのまま起動します。
 
@@ -257,7 +257,12 @@ reboot-test
      ```sh
      gcc -shared -fPIC -O2 config/x11/glycin_fix.c -o /usr/local/lib/libglycin_fix.so -ldl
      ```
-3. 実機コンソールから起動：
+3. （任意・推奨）**2D GPU (`Vivante GC320`) + ハードウェア XVideo (`Xv`) + 3D (`GC600` DRI3) デュアル GPU 構成**へ切り替える場合：
+   ```sh
+   sh config/x11/build_armada_gc320.sh
+   ```
+   - `xf86-video-armada`（`armada_drv.so` + `etnadrm_gpu.so`）をビルド・導入し、2D 描画・`A8` フォント描画・`mpv --vo=xv`（YUV→RGB565 ハードウェア拡大縮小）を **GC320 2D GPU** へオフロードしつつ、OpenGL 3D は **GC600 (DRI3)** で同時稼働させます（Xorg メモリ消費も大幅削減）。
+4. 実機コンソールから起動：
    ```sh
    startx -- vt1
    ```

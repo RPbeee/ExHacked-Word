@@ -1,6 +1,8 @@
 #!/bin/sh
 export MESA_GL_VERSION_OVERRIDE=2.1
-export ETNA_MESA_DEBUG=no_ts,linear_pe
+if ! grep -q 'Driver "armada"' /etc/X11/xorg.conf.d/10-exword.conf 2>/dev/null; then
+    export ETNA_MESA_DEBUG=no_ts,linear_pe
+fi
 [ -f /usr/local/lib/libglycin_fix.so ] && export LD_PRELOAD=/usr/local/lib/libglycin_fix.so
 [ -f "$HOME/.Xresources" ] && xrdb -merge "$HOME/.Xresources"
 xsetroot -solid "#1e1e2e"

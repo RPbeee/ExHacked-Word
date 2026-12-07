@@ -9,7 +9,7 @@
 | [exword_lcdcon.c](../kernel/drivers/exword_lcdcon.c) | FlexBus LCD 起動コンソール (`0xB0000000`) | カーネル起動直後の `earlycon`/`console=exword0` テキスト描画、`exword_drm` への引き継ぎ |
 | [exword_drm.c](../kernel/drivers/exword_drm.c) | 864×480 FlexBus MIPI-DBI LCD (`0xB0000000`, HX8398 系) + バックライト (`PTF4`/`PTB11` + `0x51`) | `panel-mipi-dbi` DRM/KMS（`/dev/dri/card0` + `/dev/fb0`）、64×64 カーソルプレーン、差分矩形 `writesl()`、`exword-backlight`（0..255 3段電流レンジ＋フリッカー防止順序）、`DISPOFF`/`SLPIN` 画面スリープ（`bl_power` & DRM DPMS 連携） |
 | [exword_fb.c](../kernel/drivers/exword_fb.c) | 864×480 RGB565 FlexBus LCD (レガシー fbdev) | `fb_deferred_io` ベースの参照用 fbdev 実装（`exword_drm` 移行後も保存） |
-| *(メインライン `etnaviv`)* | Vivante GC600/GC7000NanoUltra 3D (`0x41800000`) + GC320 2D (`0x41880000`) | `PCC3_GPU3D/2D` (`NIC1_DIV`) + `CONFIG_DRM_ETNAVIV=y` + 24 MiB CMA、`/dev/dri/renderD128` にて OpenGL 2.0/2.1 & OpenGL ES 2.0 稼働 |
+| *(メインライン `etnaviv` + `xf86-video-armada`)* | Vivante GC600/GC7000NanoUltra 3D (`0x41800000`) + GC320 2D (`0x41880000`) | `PCC3_GPU3D/2D` (`NIC1_DIV`) + `CONFIG_DRM_ETNAVIV=y` + 24 MiB CMA、`/dev/dri/renderD128` にて GC600 3D (DRI3 OpenGL 2.1) ＋ GC320 2D (`etnadrm_gpu` X11 2D/`A8`/ハードウェア `Xv`) を同時稼働 |
 | [exword_mukbd.c](../kernel/drivers/exword_mukbd.c) | M4 `RGPIO0` 9×8 物理キーボードマトリクス | `PCTLA`/`PCTLB` の M4 列割込を抑止し、A7 側から 15ms 走査＋全 48 キー同時押し・Fn 層対応 |
 | [exword_touch.c](../kernel/drivers/exword_touch.c) | ROHM BU21029MUV 抵抗膜タッチパネル (`LPI2C1 @ 0x41035000`, addr `0x40`) | `PCTLB_PCR3` で M4 タッチ割込を抑止、`RGPIO0 PTB3` PENIRQ を 10ms 監視、M4 TCML (`0x1ffea3f4`) の工場キャリブレーション値を自動取得し `/dev/input/event1` 出力 |
 | [exword_winc1500.c](../kernel/drivers/exword_winc1500.c) | ATWINC1510-MR210PB Wi-Fi (`LPSPI2`) | 純正 FW 19.6.7 を Ethernet Bypass Mode で使用（SPI フラッシュ無書換）、`FIRC_BUS_CLK` 48 MHz 独立クロック化 |

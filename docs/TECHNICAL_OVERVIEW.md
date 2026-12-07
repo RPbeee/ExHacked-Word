@@ -250,9 +250,14 @@ i.MX 7ULP の `PCC3_GPU3D` (`0x40b30140`) / `PCC3_GPU2D` (`0x40b30144`) を一�
 | コア | 物理アドレス | `CHIP_MODEL` | `CHIP_REV` | `PRODUCT_ID` | メインラインドライバ |
 |---|---|---|---|---|---|
 | **GPU3D** | `0x41800000` (IRQ 44) | `0x0600` (GC600 / GC7000NanoUltra) | `0x4653` | `0x00070005` | `CONFIG_DRM_ETNAVIV` + Mesa `etnaviv` |
-| **GPU2D** | `0x41880000` (IRQ 52) | `0x0320` (GC320) | `0x5341` | `0x00003202` | `CONFIG_DRM_ETNAVIV` |
+| **GPU2D** | `0x41880000` (IRQ 52) | `0x0320` (GC320) | `0x5341` | `0x00003202` | `CONFIG_DRM_ETNAVIV` + `xf86-video-armada` (`etnadrm_gpu`) |
 
-DTB に両ノード（親クロック `NIC1_DIV`）と 24 MiB CMA を追加しただけで `/dev/dri/renderD128` が認識され、Mesa 26.3 (`mesa-dri-gallium`) にて **OpenGL 2.0 / OpenGL ES 2.0 ハードウェアアクセラレーション**がそのまま稼働しました。
+DTB に両ノード（親クロック `NIC1_DIV`）と 24 MiB CMA を追加しただけで `/dev/dri/renderD128` が認識され、Mesa 26.3 (`mesa-dri-gallium`) にて **OpenGL 2.0 / OpenGL ES 2.0 ハードウェアアクセラレーション**がそのまま稼働しました。さらに **`xf86-video-armada` (`etnadrm_gpu`)** に以下の実機向けパッチを適用してビルドするスクリプト ([build_armada_gc320.sh](../config/x11/build_armada_gc320.sh)) により、**GC320 (2D / `A8` フォント / ハードウェア XVideo `Xv`)** と **GC600 (3D OpenGL 2.1 via DRI3)** の**デュアル GPU 同時稼働**も実現しています：
+- `armada_module.c`: KMS 認識リストへ `panel-mipi-dbi` 追加 + musl 即時 `dlopen` 向け weak スタブ追加
+- `armada_drm.c`: `DamageRegister` + `BlockHandler` で `drmModeDirtyFB()` 差分矩形転送を追加（FlexBus コマンドモード LCD 連携）
+- `etnadrm.c`: Linux 6.12 で廃止された `drm_driver.date`（空文字→`0`）を `ETNAVIV_DATE_PENGUTRONIX4` へフォールバック
+- `etnaviv_dri3.c` / `etnaviv.c`: DRI3 で `/dev/dri/renderD128` を直接開く修正＋インポート済み dmabuf への `ST_DMABUF` 付与＋`BlockHandler` 時の同期コミット
+- 実測: Xorg RSS が Glamor 時（約 35〜45 MiB）から **6〜20 MiB** へ軽量化し、`mpv --vo=xv`（GC320 ハードウェア YUV→RGB565 スケーリング）が **24 fps ドロップ 0**、`glxgears`（GC600 DRI3）が **28.5 FPS** で同時動作します。
 
 ### 6.3 FlexBus DRM/KMS (`exword_drm.c`) と Xorg `Glamor` の最適化
 X11 (`i3wm`) から Vivante GC600 を直接使うため、従来の `exword_fb.c` を発展させた DRM/KMS ドライバ [exword_drm.c](../kernel/drivers/exword_drm.c) を実装しました。
