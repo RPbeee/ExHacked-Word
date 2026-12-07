@@ -161,9 +161,12 @@ Linux ブート前に `dumper.c` を `0x63700080` から実行し、ランタイ
 - 純正の `LPSPI2` (`0x40290000`, `PTF8/9/10` ALT3 + `PTF5` CS) は `PCC2_LPSPI2` (`0x403F00A4`) の親クロックが `nic1_bus_clk` (`PCS=5`) になっていたため、CPUFreq 切替時に SPI クロックが変動して Wi-Fi が不安定化していました。
 - Linux ドライバでは `PCC2_LPSPI2` を固定 48 MHz の **`FIRC_BUS_CLK` (`PCS=3`, SCK = 8 MHz)** へ切り替え、`LPSPI_SR.MBF` 完了待ちと CS セットアップ/ホールドマージンを入れることで、CPUFreq から完全に独立させました。
 
-### 4.4 バッテリー・USB 電源監視 (`exword_power.c`)
+### 4.4 バッテリー・USB 電源監視＆ハードウェア再起動 (`exword_power.c`)
 - **バッテリー ADC**: M4 ドメイン `LPADC1` (`0x410AD000`)、`PCC1_ADC1` (`0x410B20B4`) = `0x41000000` (SOSC 24 MHz)、入力ピン `PTB12` (`IOMUXC0 +0xB0 = 0`, CH13)。
 - **サンプリング式（純正完全一致）**: `CFG=0x80000010`, `TCTRL0=0x01000000`, `CMDL1=0x0000200D`, `CMDH1=0x00020200` で 3 サンプル連続取得し、最小値を捨てて上位 2 サンプルの平均を `>> 2` することで 10-bit ADC 値（`0..1023`, `VREF = 3.300 V`）を得ます。
+- **ハードウェア再起動 (`register_restart_handler`)**:
+  - 純正 A7 リセットスタブ（SRAM `0x20005910`）を解析し、通常はクロック停止されている `PCC0_WDOG0`（`0x410260A8 |= BIT(30)`）を解除した上で `WDOG0`（`0x41025000`: `TOVAL=0x100`, `CS=0x1A0`）＋ `MU_B_CR` (`0x40220064 |= BIT(3)`) ＋ `SIM_M4` (`0x410A3000 |= BIT(0)`) によるフルチップ・ウォームリセットを実装。
+  - リセット前に共有 SRAM `0x20007810` へ `0xca00` を書けば通常の電子辞書へ、**`0xca07`（`/sys/class/power_supply/exword-battery/reboot_mode = test` / `reboot-test` コマンド）を書けば複数キー同時押し不要で直接 `TEST MENU` へ再起動**します。
 - **判定・カーブ**:
   - 電池未装着: `adc10 < 286` (`0x11E`, 約 0.92V)
   - 純正しきい値 (`0x60163504`): アルカリ `598 / 640 / 726`、Ni-MH `598 / 655 / 703`（`battery_type` sysfs で切替可）

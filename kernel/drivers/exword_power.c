@@ -31,14 +31,30 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/reboot.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
 /* Hardware physical addresses */
 #define RGPIO0_PA        0x4100F000UL /* PTB @ +0x40, PDIR @ +0x50, PTB19 = bit 19 */
+#define SEMA42_0_PA      0x4101B000UL /* GATE0 @ +0x00 (8-bit access; 2 = A7 lock) */
+#define WDOG0_PA         0x41025000UL /* M4/System Watchdog (full-chip warm reset) */
+#define PCC0_PA          0x41026000UL /* PCC0_WDOG0 @ +0xA8 */
 #define IOMUXC0_PA       0x4103D000UL /* PTB12 @ +0xB0 */
+#define SIM_M4_PA        0x410A3000UL /* SIM_M4 / PMC0 reset control @ +0x00 */
 #define LPADC1_PA        0x410AD000UL
 #define PCC1_PA          0x410B2000UL /* PCC1_ADC1 @ +0xB4 */
+#define MUB_PA           0x40220000UL /* MU_B_CR @ +0x64 */
+#define WDOG1_PA         0x403D0000UL /* A7 Watchdog (fallback reset) */
+#define PCC2_PA          0x403F0000UL /* PCC2_WDOG1 @ +0xF4 */
+#define BOOT_SRAM_PA     0x20007000UL /* Casio shared boot magic @ +0x810 (0x20007810) */
+
+#define BOOT_MAGIC_OFF   0x810u
+#define BOOT_MAGIC_NORM  0x0000CA00u  /* Normal Casio EX-word boot */
+#define BOOT_MAGIC_TEST  0x0000CA07u  /* Direct boot into TEST MENU (no key combo!) */
+#define PCC0_WDOG0_OFF   0xA8u
+#define PCC2_WDOG1_OFF   0xF4u
+#define MUB_CR_OFF       0x64u
 
 #define PTB_PDIR_OFF     0x50u
 #define PTB12_MUX_OFF    0xB0u
@@ -96,13 +112,23 @@ struct exword_power {
 	void __iomem *iomuxc0;
 	void __iomem *lpadc1;
 	void __iomem *pcc1;
+	void __iomem *sema42;
+	void __iomem *wdog0;
+	void __iomem *pcc0;
+	void __iomem *sim_m4;
+	void __iomem *mub;
+	void __iomem *wdog1;
+	void __iomem *pcc2;
+	void __iomem *boot_sram;
 
 	struct power_supply *psy_batt;
 	struct power_supply *psy_usb;
+	struct notifier_block restart_nb;
 	struct delayed_work poll_work;
 	struct mutex lock;
 
 	enum exword_batt_chem chem;
+	u32 reboot_magic;
 	unsigned long last_sample;
 	bool valid;
 	bool usb_online;
@@ -481,12 +507,147 @@ static ssize_t battery_type_store(struct device *dev, struct device_attribute *a
 }
 static DEVICE_ATTR_RW(battery_type);
 
+static ssize_t reboot_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct exword_power *ep = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%s (0x%04x)\n",
+			  (ep->reboot_magic == BOOT_MAGIC_TEST) ? "test" : "normal",
+			  ep->reboot_magic);
+}
+
+static ssize_t reboot_mode_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct exword_power *ep = power_supply_get_drvdata(psy);
+
+	if (sysfs_streq(buf, "test") || sysfs_streq(buf, "diag") || sysfs_streq(buf, "menu"))
+		ep->reboot_magic = BOOT_MAGIC_TEST;
+	else if (sysfs_streq(buf, "normal") || sysfs_streq(buf, "stock"))
+		ep->reboot_magic = BOOT_MAGIC_NORM;
+	else
+		return -EINVAL;
+
+	return count;
+}
+static DEVICE_ATTR_RW(reboot_mode);
+
 static struct attribute *exword_batt_attrs[] = {
 	&dev_attr_raw_adc.attr,
 	&dev_attr_battery_type.attr,
+	&dev_attr_reboot_mode.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(exword_batt);
+
+/* ---------------- Hardware Reset (WDOG0 + Casio 0x20007810 boot magic) ---------------- */
+
+static void exword_fire_wdog(void __iomem *wdog)
+{
+	u32 cs = readl(wdog + 0x00);
+	int i;
+
+	if (cs & BIT(13)) { /* CMD32EN */
+		writel(0xD928C520u, wdog + 0x04);
+	} else {
+		writel(0xC520u, wdog + 0x04);
+		writel(0xD928u, wdog + 0x04);
+	}
+	dsb();
+	isb();
+
+	for (i = 0; i < 1000 && !(readl(wdog + 0x00) & BIT(11)); i++)
+		udelay(1);
+
+	writel(0u,      wdog + 0x0C); /* WIN = 0 */
+	writel(0u,      wdog + 0x04); /* CNT = 0 */
+	writel(0x0010u, wdog + 0x08); /* TOVAL = 16 ticks (~16 ms on 1 kHz LPO) */
+	writel(0x01A0u, wdog + 0x00); /* CS: CLK=LPO(1), EN=1, UPDATE=1 */
+	dsb();
+	isb();
+}
+
+static int exword_restart_handler(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct exword_power *ep = container_of(nb, struct exword_power, restart_nb);
+	const char *cmd = data;
+	u32 magic = ep->reboot_magic;
+	int i, tries;
+
+	if (cmd && (!strcmp(cmd, "test") || !strcmp(cmd, "diag") || !strcmp(cmd, "menu")))
+		magic = BOOT_MAGIC_TEST;
+
+	/* Hold SEMA42_0 GATE0 so M4 domain stays awake while accessing SRAM/WDOG0 */
+	if (ep->sema42) {
+		for (i = 0; i < 5000; i++) {
+			writeb(2, ep->sema42);
+			if (readb(ep->sema42) == 2)
+				break;
+			udelay(1);
+		}
+	}
+
+	/* Program Casio shared boot magic (0xca00=normal, 0xca07=TEST MENU) */
+	if (ep->boot_sram) {
+		writel(magic, ep->boot_sram + BOOT_MAGIC_OFF);
+		dsb();
+	}
+
+	pr_emerg("exword-power: triggering Casio WDOG0 reset (magic=0x%04x)...\n", magic);
+
+	/*
+	 * Exact stock Casio A7 reset sequence (20005918..200059bc):
+	 *   1. Ungate PCC0_WDOG0 (0x410260A8 |= BIT(30)) — gated OFF at runtime!
+	 *   2. Unlock & arm WDOG0 (0x41025000): TOVAL=0x100, CS=0x1A0
+	 *   3. Assert MU_B_CR BIT(3) (0x40220064) and SIM_M4 BIT(0) (0x410A3000)
+	 */
+	if (ep->pcc0 && ep->wdog0) {
+		u32 pcc = readl(ep->pcc0 + PCC0_WDOG0_OFF);
+
+		writel(pcc | BIT(30), ep->pcc0 + PCC0_WDOG0_OFF);
+		for (i = 0; i < 10000 && !(readl(ep->pcc0 + PCC0_WDOG0_OFF) & BIT(30)); i++)
+			udelay(1);
+		dsb();
+		isb();
+
+		for (tries = 0; tries < 5; tries++) {
+			writel(0xC520u, ep->wdog0 + 0x04);
+			writel(0xD928u, ep->wdog0 + 0x04);
+			dsb();
+			isb();
+			writel(0u,      ep->wdog0 + 0x0C); /* WIN = 0 */
+			writel(0u,      ep->wdog0 + 0x04); /* CNT = 0 */
+			writel(0x0100u, ep->wdog0 + 0x08); /* TOVAL = 0x100 */
+			writel(0x01A0u, ep->wdog0 + 0x00); /* CS = 0x01A0 */
+			dsb();
+			isb();
+
+			if (ep->mub) {
+				writel(readl(ep->mub + MUB_CR_OFF) | BIT(3),
+				       ep->mub + MUB_CR_OFF);
+				(void)readl(ep->mub + MUB_CR_OFF);
+			}
+			if (ep->sim_m4) {
+				writel(readl(ep->sim_m4) | BIT(0), ep->sim_m4);
+				(void)readl(ep->sim_m4);
+			}
+			mdelay(200);
+		}
+	}
+
+	/* Fallback: A7 WDOG1 if WDOG0 did not reset */
+	if (ep->pcc2 && ep->wdog1) {
+		writel(0x41000000u, ep->pcc2 + PCC2_WDOG1_OFF);
+		dsb();
+		exword_fire_wdog(ep->wdog1);
+		mdelay(500);
+	}
+
+	return NOTIFY_DONE;
+}
 
 static char *exword_usb_supplied_to[] = {
 	"exword-battery",
@@ -513,13 +674,22 @@ static int exword_power_probe(struct platform_device *pdev)
 
 	ep->dev = &pdev->dev;
 	ep->chem = CHEM_ALKALINE;
+	ep->reboot_magic = BOOT_MAGIC_NORM;
 	mutex_init(&ep->lock);
 	INIT_DELAYED_WORK(&ep->poll_work, exword_power_poll_work);
 
-	ep->rgpio0  = devm_ioremap(&pdev->dev, RGPIO0_PA, SZ_4K);
-	ep->iomuxc0 = devm_ioremap(&pdev->dev, IOMUXC0_PA, SZ_4K);
-	ep->lpadc1  = devm_ioremap(&pdev->dev, LPADC1_PA, SZ_4K);
-	ep->pcc1    = devm_ioremap(&pdev->dev, PCC1_PA, SZ_4K);
+	ep->rgpio0    = devm_ioremap(&pdev->dev, RGPIO0_PA, SZ_4K);
+	ep->iomuxc0   = devm_ioremap(&pdev->dev, IOMUXC0_PA, SZ_4K);
+	ep->lpadc1    = devm_ioremap(&pdev->dev, LPADC1_PA, SZ_4K);
+	ep->pcc1      = devm_ioremap(&pdev->dev, PCC1_PA, SZ_4K);
+	ep->sema42    = devm_ioremap(&pdev->dev, SEMA42_0_PA, SZ_4K);
+	ep->wdog0     = devm_ioremap(&pdev->dev, WDOG0_PA, SZ_4K);
+	ep->pcc0      = devm_ioremap(&pdev->dev, PCC0_PA, SZ_4K);
+	ep->sim_m4    = devm_ioremap(&pdev->dev, SIM_M4_PA, SZ_4K);
+	ep->mub       = devm_ioremap(&pdev->dev, MUB_PA, SZ_4K);
+	ep->wdog1     = devm_ioremap(&pdev->dev, WDOG1_PA, SZ_4K);
+	ep->pcc2      = devm_ioremap(&pdev->dev, PCC2_PA, SZ_4K);
+	ep->boot_sram = devm_ioremap(&pdev->dev, BOOT_SRAM_PA, SZ_4K);
 	if (!ep->rgpio0 || !ep->iomuxc0 || !ep->lpadc1 || !ep->pcc1)
 		return -ENOMEM;
 
@@ -545,6 +715,13 @@ static int exword_power_probe(struct platform_device *pdev)
 		return PTR_ERR(ep->psy_batt);
 
 	platform_set_drvdata(pdev, ep);
+
+	ep->restart_nb.notifier_call = exword_restart_handler;
+	ep->restart_nb.priority = 200;
+	ret = register_restart_handler(&ep->restart_nb);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to register restart handler: %d\n", ret);
+
 	schedule_delayed_work(&ep->poll_work, msecs_to_jiffies(POLL_INTERVAL_MS));
 
 	dev_info(&pdev->dev,
@@ -558,6 +735,7 @@ static void exword_power_remove(struct platform_device *pdev)
 {
 	struct exword_power *ep = platform_get_drvdata(pdev);
 
+	unregister_restart_handler(&ep->restart_nb);
 	cancel_delayed_work_sync(&ep->poll_work);
 }
 

@@ -393,6 +393,16 @@ esac
 EOF
 chmod +x "$MNT/usr/local/bin/wifi"
 
+cat > "$MNT/usr/local/bin/reboot-test" << 'EOF'
+#!/bin/sh
+# Reboot EX-word directly into TEST MENU without holding any key combo!
+if [ -w /sys/class/power_supply/exword-battery/reboot_mode ]; then
+    echo test > /sys/class/power_supply/exword-battery/reboot_mode
+fi
+exec reboot "$@"
+EOF
+chmod +x "$MNT/usr/local/bin/reboot-test"
+
 cat > "$MNT/etc/profile.d/exword.sh" << 'EOF'
 export PS1='exword:\w# '
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

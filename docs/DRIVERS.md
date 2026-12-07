@@ -14,7 +14,7 @@
 | [exword_touch.c](../kernel/drivers/exword_touch.c) | ROHM BU21029MUV 抵抗膜タッチパネル (`LPI2C1 @ 0x41035000`, addr `0x40`) | `PCTLB_PCR3` で M4 タッチ割込を抑止、`RGPIO0 PTB3` PENIRQ を 10ms 監視、M4 TCML (`0x1ffea3f4`) の工場キャリブレーション値を自動取得し `/dev/input/event1` 出力 |
 | [exword_winc1500.c](../kernel/drivers/exword_winc1500.c) | ATWINC1510-MR210PB Wi-Fi (`LPSPI2`) | 純正 FW 19.6.7 を Ethernet Bypass Mode で使用（SPI フラッシュ無書換）、`FIRC_BUS_CLK` 48 MHz 独立クロック化 |
 | [exword_cpufreq.c](../kernel/drivers/exword_cpufreq.c) | Cortex-A7 動的周波数制御 (`SCG1`/`SMC1`) | RUN 475 MHz / 純正 HSRUN 678 MHz / 実験 720 MHz 切替、`casio,boot-freq-khz` による起動時自動設定対応 |
-| [exword_power.c](../kernel/drivers/exword_power.c) | `LPADC1` CH13 電池監視 + `PTB19` USB VBUS | 純正 3 回サンプリング平均式を再現、アルカリ/Ni-MH 切替可能な標準 `power_supply` sysfs |
+| [exword_power.c](../kernel/drivers/exword_power.c) | `LPADC1` CH13 電池監視 + `PTB19` USB VBUS + `WDOG0` リセット | 純正 3 回サンプリング平均式、`power_supply` sysfs、純正リセット手順（`PCC0_WDOG0`＋`WDOG0`＋`0x20007810` マジック）による `reboot` / `reboot-test`（TEST MENU 直行） |
 | [exword_audio.c](../kernel/drivers/exword_audio.c) | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` | ALSA PCM + Mixer（16 段階音量・ミュート・スピーカー/イヤホン自動切替）、`SEMA42_0 GATE0` M4 覚醒ロック |
 
 ---

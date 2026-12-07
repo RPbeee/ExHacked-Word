@@ -19,7 +19,7 @@
 | **USB シリアル** | ChipIdea USB OTG (`0x40330000`) Gadget CDC-ACM | `/dev/ttyGS0`（ホスト PC からシリアルログイン可能） |
 | **Wi-Fi** | Microchip `ATWINC1510-MR210PB` (FW 19.6.7, Ethernet Bypass Mode)<br>`LPSPI2` を独立 `FIRC_BUS_CLK` (48 MHz, SCK=8 MHz) 駆動 | `wlan0` / WPA2-PSK / DHCP / `sshd` ([exword_winc1500.c](kernel/drivers/exword_winc1500.c)) |
 | **CPU 周波数制御** | i.MX 7ULP Cortex-A7 (`SCG1` / `SMC1` / `PMC1`) | `/sys/devices/system/cpu/cpufreq` 最大 678 MHz（実験 720 MHz, 起動時自動設定可）([exword_cpufreq.c](kernel/drivers/exword_cpufreq.c)) |
-| **バッテリー / USB 電源** | `LPADC1` CH13 (`PTB12`, 単3×2本 アルカリ/Ni-MH) + `PTB19` VBUS | `/sys/class/power_supply/exword-{battery,usb}` ([exword_power.c](kernel/drivers/exword_power.c)) |
+| **バッテリー / USB 電源 / 再起動** | `LPADC1` CH13 (`PTB12`, 単3×2本) + `PTB19` VBUS + `WDOG0` ハードウェアリセット | `/sys/class/power_supply/exword-{battery,usb}`, `reboot` / `reboot-test`（TEST MENU 直行）([exword_power.c](kernel/drivers/exword_power.c)) |
 | **オーディオ (ALSA)** | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` + `SEMA42_0 GATE0` M4 覚醒ロック | `hw:0,0` / スピーカー・イヤホン自動切替 / 16 段階音量 / MP3 再生 ([exword_audio.c](kernel/drivers/exword_audio.c)) |
 | **GUI デスクトップ (実験)** | Xorg (`modesetting` + `Glamor`, `DefaultDepth 16` RGB565 ネイティブ) + `i3wm` + `i3bar` | Vivante GC600 ハードウェア描画 (`glxgears` ~43 FPS / `mpv` 24 fps 再生 / 2D 最大 100 FPS) ([config/x11/](config/x11/)) |
 
@@ -207,12 +207,18 @@ echo 720000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_setspeed
 cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq
 ```
 
-### バッテリー・USB 電源状態の確認
+### バッテリー・USB 電源状態の確認＆クリーン再起動
 ```sh
 cat /sys/class/power_supply/exword-usb/online
 cat /sys/class/power_supply/exword-battery/{present,status,voltage_now,capacity,battery_type}
 # Ni-MH (eneloop 等) を使う場合:
 echo nimh > /sys/class/power_supply/exword-battery/battery_type
+
+# クリーン再起動（通常の電子辞書へ戻る）
+reboot
+
+# 複数キー同時押しなしで直接 TEST MENU へ再起動（OS UPDATE で Linux 再起動するときに超便利）
+reboot-test
 ```
 
 ### 実験的 GUI（X11 + `i3wm` + Vivante 3D GPU + スタイラス）
