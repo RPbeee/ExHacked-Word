@@ -16,6 +16,19 @@
  *   - Hardware DMA: eDMA0 @ 0x41008000 (TCD0 @ 0x41009000) + DMAMUX0 @ 0x41020000
  *                   DMAMUX0 CH0 = 0x8000002C (source 44 = SAI0 TX)
  *                   Cyclic TCD0 (SLAST = -buffer_bytes) -> SAI0 TDR0 (0x41037020)
+ *
+ * Microphone capture (stock M4 "record" mode, 0x1ffe420c -> 0x1ffe2806(1)):
+ *   - Codec:        mode 5 tables 0x1ffe386c (16) + 0x1ffe3914 (55), patched by
+ *                   0x1ffe2c40 (rate, mic gain 0x73/0x5b, 0x69/0xdb flags), then
+ *                   0x210e, 0x0d06, 0x1301. Mic gain steps: table 0x1ffe3a80.
+ *   - SAI0 RX:      async master (0x1ffe4a6e, emulated SAI_RxInit/SetFormat):
+ *                   RCR1=8, RCR2=0x07000000|DIV (16k:5 32k:2 48k:1), RCR3=0x00010000,
+ *                   RCR4=0x00011F11, RCR5=0x1F1F0F00, RMR=1 (mono, right slot),
+ *                   RCSR=0x02000001 -> 0x82000001
+ *   - Hardware DMA: DMAMUX0 CH1 = 0x8000002B (source 43 = SAI0 RX), eDMA0 TCD1:
+ *                   SADDR=RDR0 (0x410370A0), SOFF=0, ATTR=0x0101, NBYTES=16, DOFF=2
+ *                   Format: S16_LE mono, 16000 / 32000 / 48000 Hz
+ *   SAI0 is either playing or recording (as on the stock firmware).
  */
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -26,6 +39,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
@@ -69,7 +83,18 @@
 #define SAI_TDR0         0x20u
 #define SAI_TMR          0x60u
 
+/* SAI0 RX registers */
+#define SAI_RCSR         0x88u
+#define SAI_RCR1         0x8Cu
+#define SAI_RCR2         0x90u
+#define SAI_RCR3         0x94u
+#define SAI_RCR4         0x98u
+#define SAI_RCR5         0x9Cu
+#define SAI_RDR0         0xA0u
+#define SAI_RMR          0xE0u
+
 #define SAI0_TDR0_PA     (SAI0_PA + SAI_TDR0)
+#define SAI0_RDR0_PA     (SAI0_PA + SAI_RDR0)
 #define SAI0_MCLK_HZ     12288000u
 
 /* eDMA0 registers */
@@ -83,6 +108,9 @@
 #define EDMA_CINT        0x01Fu
 
 #define EDMA_TCD0        0x1000u
+#define EDMA_TCD1        0x1020u
+#define EDMA_RX_CH       1u
+#define DMAMUX_CH1_OFF   0x04u
 #define TCD_SADDR        0x00u
 #define TCD_SOFF         0x04u
 #define TCD_ATTR         0x06u
@@ -97,7 +125,16 @@
 
 #define CODEC_I2C_ADDR7  0x1Au /* 8-bit write 0x34 */
 #define DMA_MINOR_BYTES  8u    /* 4 x 16-bit samples per SAI0 FIFO request (watermark=8 of 16) */
+#define DMA_RX_MINOR_BYTES 16u /* 8 x 16-bit samples per SAI0 RX request (stock TCD1 NBYTES) */
 #define MAX_VOL_STEP     15
+#define MAX_MIC_STEP     7
+#define DEFAULT_MIC_STEP 3     /* stock 0x1ffe4376: gain index 3 (0x73=0x56, 0x5b=0x20) */
+
+enum codec_patch {
+	PATCH_NONE = 0,
+	PATCH_PLAY,
+	PATCH_REC,
+};
 
 enum exword_route {
 	ROUTE_AUTO = 0,
@@ -143,6 +180,33 @@ static const u16 codec_spk_out[27] = {
 static const u16 codec_hp_tail[4]  = { 0x2502, 0x3ff1, 0x21ca, 0x1302 };
 static const u16 codec_spk_pre[1]  = { 0x2502 };
 static const u16 codec_spk_tail[7] = { 0xdd00, 0x1d02, 0x73e7, 0x1d00, 0x278d, 0x278f, 0x1302 };
+
+/* Stock record (mode 5) tables 0x1ffe386c / 0x1ffe3914 + tail 0x1ffe3ae0/2/6 */
+static const u16 codec_rec_init1[16] = {
+	0x0103, 0x5910, 0x1d01, 0x0510, 0x0f01, 0x1304, 0x1d00, 0x2101,
+	0x0d02, 0x0f10, 0x61a2, 0x63a2, 0x1514, 0x5b20, 0x230a, 0x3100,
+};
+
+static const u16 codec_rec_init2[55] = {
+	0x5d05, 0x75e7, 0x77e7, 0x79e7, 0x7be7, 0x7de7, 0x8100, 0x8300,
+	0x8500, 0x8700, 0x8900, 0x8b00, 0x8d00, 0x8f00, 0x9100, 0x9300,
+	0x9500, 0x9700, 0x9900, 0x9b00, 0x9d00, 0x9f00, 0xa100, 0xa300,
+	0xa500, 0xa700, 0x7f00, 0x6701, 0x6b00, 0x1d01, 0xa701, 0xa960,
+	0xab15, 0x1d00, 0xb305, 0xb504, 0xb91d, 0x7356, 0xbb00, 0xbf02,
+	0xcd80, 0x690a, 0x1d01, 0xdfa1, 0xe10b, 0xe307, 0xe514, 0xe700,
+	0xe935, 0xeb88, 0xdb01, 0x1d00, 0x2f00, 0x6b00, 0x6dff,
+};
+
+/* Stock mic gain lookup 0x1ffe3a80 (codec page 0 reg 0x73), index 0..7 */
+static const u8 mic_gain_tbl[MAX_MIC_STEP + 1] = {
+	0x00, 0x3b, 0x4e, 0x56, 0x5e, 0x66, 0x6e, 0x76,
+};
+
+/* Stock 0x1ffe2d44: reg 0x5b bits[7:5] follow the gain index */
+static u8 mic_gain_5b_bits(int step)
+{
+	return step == 3 ? 0x20u : step == 4 ? 0x40u : 0x00u;
+}
 
 static const u16 codec_off_hp[5]   = { 0x1d00, 0x1300, 0x2500, 0x210a, 0x2102 };
 static const u16 codec_off_spk[5]  = { 0x1d00, 0x1300, 0x278d, 0x2704, 0x2500 };
@@ -194,6 +258,10 @@ struct exword_audio {
 	int volume;    /* 0..15 */
 	bool unmuted;
 	enum exword_route route;
+
+	bool capture;        /* the open substream is the capture one */
+	bool codec_capture;  /* codec is in stock record (mode 5) setup */
+	int mic_gain;        /* 0..7, stock default 3 */
 
 	struct delayed_work jack_work;
 };
@@ -295,8 +363,37 @@ static int audio_i2c_write(struct exword_audio *a, u8 reg, u8 val)
 	return -ETIMEDOUT;
 }
 
+static u8 codec_rec_patch(struct exword_audio *a, u8 reg, u8 val, u8 page,
+			  unsigned int rate)
+{
+	/* Exact stock record patching (0x1ffe2c40..0x1ffe2df4) */
+	switch (reg) {
+	case 0x01:
+		return rate == 32000 ? 0x06u : rate == 48000 ? 0x08u : 0x03u;
+	case 0x59:
+		return rate >= 32000 ? 0x20u : 0x10u;
+	case 0x73:
+		return mic_gain_tbl[clamp(a->mic_gain, 0, MAX_MIC_STEP)];
+	case 0x5b:
+		return (val & 0x1fu) | mic_gain_5b_bits(a->mic_gain);
+	case 0x69:
+		return val | 0x02u;	/* param[0] = 1 (stock default) */
+	case 0xdb:
+		return val | 0x01u;	/* param[4] = 1 (stock default) */
+	case 0x05:
+		if (page == 1)
+			return rate == 48000 ? 0x08u : 0x10u;
+		break;
+	case 0x13:
+		if (page == 1)
+			return rate == 48000 ? 0x02u : 0x04u;
+		break;
+	}
+	return val;
+}
+
 static int codec_send_table(struct exword_audio *a, const u16 *tbl, size_t n,
-			    unsigned int rate, unsigned int ch, bool patch)
+			    unsigned int rate, unsigned int ch, enum codec_patch patch)
 {
 	u8 page = 0;
 	size_t i;
@@ -313,7 +410,9 @@ static int codec_send_table(struct exword_audio *a, const u16 *tbl, size_t n,
 		if (reg == 0x1Du) {
 			if (val <= 2u)
 				page = val;
-		} else if (patch) {
+		} else if (patch == PATCH_REC) {
+			val = codec_rec_patch(a, reg, val, page, rate);
+		} else if (patch == PATCH_PLAY) {
 			/* Exact Casio rate & channel patching (0x1ffe2a1a..0x1ffe2c3c) */
 			if (reg == 0x01u && page == 0) {
 				switch (rate) {
@@ -369,7 +468,7 @@ static void exword_apply_volume_locked(struct exword_audio *a)
 	int idx;
 	u8 reg_val;
 
-	if (!a->codec_on)
+	if (!a->codec_on || a->codec_capture)
 		return;
 
 	idx = a->unmuted ? clamp(a->volume, 0, MAX_VOL_STEP) : 0;
@@ -404,22 +503,22 @@ static int exword_codec_power_on_locked(struct exword_audio *a, unsigned int rat
 	dsb();
 
 	/* 2. Core codec init sequence (exact Casio 0x1ffe287e..0x1ffe2984) */
-	ret = codec_send_table(a, codec_init1, ARRAY_SIZE(codec_init1), rate, ch, true);
+	ret = codec_send_table(a, codec_init1, ARRAY_SIZE(codec_init1), rate, ch, PATCH_PLAY);
 	if (ret)
 		return ret;
-	ret = codec_send_table(a, codec_init2, ARRAY_SIZE(codec_init2), rate, ch, false);
+	ret = codec_send_table(a, codec_init2, ARRAY_SIZE(codec_init2), rate, ch, PATCH_NONE);
 	if (ret)
 		return ret;
-	ret = codec_send_table(a, codec_init3, ARRAY_SIZE(codec_init3), rate, ch, true);
+	ret = codec_send_table(a, codec_init3, ARRAY_SIZE(codec_init3), rate, ch, PATCH_PLAY);
 	if (ret)
 		return ret;
 
 	if (use_hp) {
-		ret = codec_send_table(a, codec_hp_out, ARRAY_SIZE(codec_hp_out), rate, ch, false);
+		ret = codec_send_table(a, codec_hp_out, ARRAY_SIZE(codec_hp_out), rate, ch, PATCH_NONE);
 		if (ret)
 			return ret;
 	} else {
-		ret = codec_send_table(a, codec_spk_out, ARRAY_SIZE(codec_spk_out), rate, ch, true);
+		ret = codec_send_table(a, codec_spk_out, ARRAY_SIZE(codec_spk_out), rate, ch, PATCH_PLAY);
 		if (ret)
 			return ret;
 	}
@@ -430,24 +529,75 @@ static int exword_codec_power_on_locked(struct exword_audio *a, unsigned int rat
 	audio_i2c_write(a, 0x0Du, 0x06u);
 
 	if (use_hp) {
-		ret = codec_send_table(a, codec_hp_tail, ARRAY_SIZE(codec_hp_tail), rate, ch, true);
+		ret = codec_send_table(a, codec_hp_tail, ARRAY_SIZE(codec_hp_tail), rate, ch, PATCH_PLAY);
 		if (ret)
 			return ret;
 	} else {
-		ret = codec_send_table(a, codec_spk_pre, ARRAY_SIZE(codec_spk_pre), rate, ch, true);
+		ret = codec_send_table(a, codec_spk_pre, ARRAY_SIZE(codec_spk_pre), rate, ch, PATCH_PLAY);
 		if (ret)
 			return ret;
 		msleep(10);
-		ret = codec_send_table(a, codec_spk_tail, ARRAY_SIZE(codec_spk_tail), rate, ch, true);
+		ret = codec_send_table(a, codec_spk_tail, ARRAY_SIZE(codec_spk_tail), rate, ch, PATCH_PLAY);
 		if (ret)
 			return ret;
 	}
 
 	a->codec_on = true;
+	a->codec_capture = false;
 	a->active_hp = use_hp;
 	a->active_rate = rate;
 	a->active_ch = ch;
 	exword_apply_volume_locked(a);
+	return 0;
+}
+
+static void exword_apply_mic_gain_locked(struct exword_audio *a)
+{
+	int g = clamp(a->mic_gain, 0, MAX_MIC_STEP);
+
+	if (!a->codec_on || !a->codec_capture)
+		return;
+	audio_i2c_write(a, 0x1Du, 0x00u);
+	audio_i2c_write(a, 0x73u, mic_gain_tbl[g]);
+	audio_i2c_write(a, 0x5Bu, mic_gain_5b_bits(g));
+}
+
+/* Stock record codec bring-up (0x1ffe2806(1) -> 0x1ffe2868(5) -> 0x1ffe2986) */
+static int exword_codec_capture_on_locked(struct exword_audio *a, unsigned int rate)
+{
+	int ret;
+
+	writel_relaxed(readl_relaxed(a->rgpio1 + PTD_OFF + GPIO_PDDR) | BIT(0),
+		       a->rgpio1 + PTD_OFF + GPIO_PDDR);
+	writel_relaxed(BIT(0), a->rgpio1 + PTD_OFF + GPIO_PSOR);
+	dsb();
+	msleep(100);
+
+	writel_relaxed(readl_relaxed(a->rgpio0 + GPIO_PDDR) | BIT(8),
+		       a->rgpio0 + GPIO_PDDR);
+	writel_relaxed(BIT(8), a->rgpio0 + GPIO_PSOR);
+	dsb();
+
+	ret = codec_send_table(a, codec_rec_init1, ARRAY_SIZE(codec_rec_init1), rate, 1, PATCH_REC);
+	if (ret)
+		return ret;
+	ret = codec_send_table(a, codec_rec_init2, ARRAY_SIZE(codec_rec_init2), rate, 1, PATCH_REC);
+	if (ret)
+		return ret;
+
+	msleep(50);
+	audio_i2c_write(a, 0x21u, 0x0Eu);
+	msleep(50);
+	audio_i2c_write(a, 0x0Du, 0x06u);
+	ret = audio_i2c_write(a, 0x13u, 0x01u);
+	if (ret)
+		return ret;
+
+	a->codec_on = true;
+	a->codec_capture = true;
+	a->active_hp = exword_hp_inserted(a);
+	a->active_rate = rate;
+	a->active_ch = 1;
 	return 0;
 }
 
@@ -456,10 +606,13 @@ static void exword_codec_power_off_locked(struct exword_audio *a)
 	if (!a->codec_on)
 		return;
 
+	/* Stock mode 2 (0x1ffe29ea) picks the off table from the jack state */
+	if (a->codec_capture)
+		a->active_hp = exword_hp_inserted(a);
 	if (a->active_hp)
-		codec_send_table(a, codec_off_hp, ARRAY_SIZE(codec_off_hp), 48000, 2, false);
+		codec_send_table(a, codec_off_hp, ARRAY_SIZE(codec_off_hp), 48000, 2, PATCH_NONE);
 	else
-		codec_send_table(a, codec_off_spk, ARRAY_SIZE(codec_off_spk), 48000, 2, false);
+		codec_send_table(a, codec_off_spk, ARRAY_SIZE(codec_off_spk), 48000, 2, PATCH_NONE);
 	audio_i2c_write(a, 0x13u, 0x00u);
 
 	writel_relaxed(BIT(0), a->rgpio1 + PTD_OFF + GPIO_PCOR);
@@ -467,6 +620,7 @@ static void exword_codec_power_off_locked(struct exword_audio *a)
 	dsb();
 
 	a->codec_on = false;
+	a->codec_capture = false;
 }
 
 /* ---------------- SAI0 + eDMA0 cyclic playback engine ---------------- */
@@ -567,6 +721,102 @@ static void exword_sai0_edma_configure(struct exword_audio *a, unsigned int rate
 	dsb();
 }
 
+/*
+ * SAI0 RX (async master) + eDMA0 CH1, register-for-register what the stock M4
+ * SAI_RxInit / SAI_TransferRxSetFormatEDMA / SAI_TransferReceiveEDMA write
+ * (0x1ffe4a6e..0x1ffe4b08, 0x1ffe4d0c), with a cyclic TCD instead of the
+ * stock 3-buffer scatter/gather ring.
+ */
+static void exword_sai0_rx_edma_configure(struct exword_audio *a, unsigned int rate,
+					  dma_addr_t buf_pa, u32 buf_bytes)
+{
+	void __iomem *sai = a->sai0;
+	void __iomem *dma = a->edma0;
+	void __iomem *tcd = dma + EDMA_TCD1;
+	u32 div = (SAI0_MCLK_HZ / (rate * 64u)) / 2u - 1u;
+	u16 major_cnt = (u16)(buf_bytes / DMA_RX_MINOR_BYTES);
+
+	exword_sai0_pinmux(a);
+
+	if (!(readl_relaxed(a->pcc0 + PCC0_DMA0_OFF) & BIT(30))) {
+		writel_relaxed(BIT(30), a->pcc0 + PCC0_DMA0_OFF);
+		while (!(readl_relaxed(a->pcc0 + PCC0_DMA0_OFF) & BIT(30)))
+			cpu_relax();
+	}
+	if (!(readl_relaxed(a->pcc0 + PCC0_DMAMUX0_OFF) & BIT(30))) {
+		writel_relaxed(BIT(30), a->pcc0 + PCC0_DMAMUX0_OFF);
+		while (!(readl_relaxed(a->pcc0 + PCC0_DMAMUX0_OFF) & BIT(30)))
+			cpu_relax();
+	}
+	writel_relaxed(0x00000000u, a->pcc0 + PCC0_SAI0_OFF);
+	writel_relaxed(0x04000001u, a->pcc0 + PCC0_SAI0_OFF);
+	writel_relaxed(0x44000001u, a->pcc0 + PCC0_SAI0_OFF);
+	while (!(readl_relaxed(a->pcc0 + PCC0_SAI0_OFF) & BIT(30)))
+		cpu_relax();
+	dsb();
+
+	/* Stop DMA CH0/CH1 and reset both SAI0 directions (stock SAI_RxInit) */
+	writeb_relaxed(0u, dma + EDMA_CERQ);
+	writeb_relaxed(EDMA_RX_CH, dma + EDMA_CERQ);
+	writeb_relaxed(EDMA_RX_CH, dma + EDMA_CDNE);
+	writeb_relaxed(EDMA_RX_CH, dma + EDMA_CERR);
+	writeb_relaxed(EDMA_RX_CH, dma + EDMA_CINT);
+
+	writel_relaxed(0x03000000u, sai + SAI_TCSR);
+	writel_relaxed(0x02000000u, sai + SAI_TCSR);
+	writel_relaxed(0x00000000u, sai + SAI_TCSR);
+	writel_relaxed(0x03000000u, sai + SAI_RCSR);
+	writel_relaxed(0x02000000u, sai + SAI_RCSR);
+	writel_relaxed(0x00000000u, sai + SAI_RCSR);
+
+	writel_relaxed(8u, sai + SAI_RCR1);                          /* watermark = 8 */
+	writel_relaxed(0x07000000u | (div & 0xFFu), sai + SAI_RCR2); /* async, MSEL=1, BCP, BCD */
+	writel_relaxed(0x00010000u, sai + SAI_RCR3);                 /* RCE0 */
+	writel_relaxed(0x00011F11u, sai + SAI_RCR4);                 /* LJ, 2x32b, FS master */
+	writel_relaxed(0x1F1F0F00u, sai + SAI_RCR5);                 /* 16-bit, FBT=15 */
+	writel_relaxed(0x00000001u, sai + SAI_RMR);                  /* mono: mask word 0 */
+
+	writel_relaxed(readl_relaxed(dma + EDMA_CR) & ~BIT(5), dma + EDMA_CR);
+
+	/* DMAMUX0 CH1 -> source 43 (0x2B = SAI0 RX) */
+	writel_relaxed(0x0000002Bu, a->dmamux0 + DMAMUX_CH1_OFF);
+	writel_relaxed(0x8000002Bu, a->dmamux0 + DMAMUX_CH1_OFF);
+
+	writew_relaxed(0x0000u, tcd + TCD_CSR);
+	writel_relaxed((u32)SAI0_RDR0_PA, tcd + TCD_SADDR);
+	writew_relaxed(0u, tcd + TCD_SOFF);
+	writew_relaxed(0x0101u, tcd + TCD_ATTR);              /* 16-bit src / dst */
+	writel_relaxed(DMA_RX_MINOR_BYTES, tcd + TCD_NBYTES);
+	writel_relaxed(0u, tcd + TCD_SLAST);
+	writel_relaxed((u32)buf_pa, tcd + TCD_DADDR);
+	writew_relaxed(2u, tcd + TCD_DOFF);
+	writew_relaxed(major_cnt, tcd + TCD_CITER);
+	writel_relaxed((u32)(-(s32)buf_bytes), tcd + TCD_DLAST_SGA);
+	writew_relaxed(major_cnt, tcd + TCD_BITER);
+	writew_relaxed(0x0000u, tcd + TCD_CSR);               /* cyclic, no IRQ */
+	dsb();
+}
+
+static void exword_sai0_rx_edma_start(struct exword_audio *a)
+{
+	writeb_relaxed(EDMA_RX_CH, a->edma0 + EDMA_SERQ);
+	dsb();
+	writel_relaxed(0x02000001u, a->sai0 + SAI_RCSR);	/* FR + FRDE */
+	writel_relaxed(0x82000001u, a->sai0 + SAI_RCSR);	/* RE */
+	dsb();
+}
+
+static void exword_sai0_rx_edma_stop(struct exword_audio *a)
+{
+	if (readl_relaxed(a->pcc0 + PCC0_SAI0_OFF) & BIT(30))
+		writel_relaxed(0x00000000u, a->sai0 + SAI_RCSR);
+	if (readl_relaxed(a->pcc0 + PCC0_DMA0_OFF) & BIT(30)) {
+		writeb_relaxed(EDMA_RX_CH, a->edma0 + EDMA_CERQ);
+		writeb_relaxed(EDMA_RX_CH, a->edma0 + EDMA_CDNE);
+	}
+	dsb();
+}
+
 static void exword_sai0_edma_start(struct exword_audio *a)
 {
 	/* Enable DMA0 CH0 hardware request, then enable SAI0 FRDE + TE */
@@ -589,12 +839,22 @@ static void exword_sai0_edma_stop(struct exword_audio *a)
 
 static u32 exword_edma_pos_bytes(struct exword_audio *a)
 {
-	u32 saddr = readl_relaxed(a->edma0 + EDMA_TCD0 + TCD_SADDR);
+	u32 addr = a->capture ?
+		readl_relaxed(a->edma0 + EDMA_TCD1 + TCD_DADDR) :
+		readl_relaxed(a->edma0 + EDMA_TCD0 + TCD_SADDR);
 	u32 base = (u32)a->dma_addr;
 
-	if (saddr < base || saddr >= base + a->dma_buf_bytes)
+	if (addr < base || addr >= base + a->dma_buf_bytes)
 		return 0;
-	return saddr - base;
+	return addr - base;
+}
+
+static void exword_stream_stop(struct exword_audio *a)
+{
+	if (a->capture)
+		exword_sai0_rx_edma_stop(a);
+	else
+		exword_sai0_edma_stop(a);
 }
 
 static enum hrtimer_restart exword_period_timer_cb(struct hrtimer *t)
@@ -635,7 +895,7 @@ static void exword_jack_work(struct work_struct *work)
 	struct exword_audio *a = container_of(work, struct exword_audio, jack_work.work);
 
 	mutex_lock(&a->hw_lock);
-	if (a->codec_on && a->route == ROUTE_AUTO) {
+	if (a->codec_on && !a->codec_capture && a->route == ROUTE_AUTO) {
 		bool hp = exword_want_hp(a);
 		if (hp != a->active_hp) {
 			dev_info(a->dev, "Audio output switched to %s\n",
@@ -676,10 +936,142 @@ static const struct snd_pcm_hardware exword_pcm_hw = {
 	.periods_max      = 16,
 };
 
+static const unsigned int exword_cap_rates[] = { 16000, 32000, 48000 };
+
+static const struct snd_pcm_hw_constraint_list exword_cap_rate_constraints = {
+	.count = ARRAY_SIZE(exword_cap_rates),
+	.list  = exword_cap_rates,
+};
+
+static const struct snd_pcm_hardware exword_cap_hw = {
+	.info = SNDRV_PCM_INFO_MMAP |
+		SNDRV_PCM_INFO_MMAP_VALID |
+		SNDRV_PCM_INFO_INTERLEAVED |
+		SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats          = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates            = SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_32000 |
+			    SNDRV_PCM_RATE_48000,
+	.rate_min         = 16000,
+	.rate_max         = 48000,
+	.channels_min     = 1,
+	.channels_max     = 1,
+	.buffer_bytes_max = 65536,
+	.period_bytes_min = 512,
+	.period_bytes_max = 16384,
+	.periods_min      = 2,
+	.periods_max      = 16,
+};
+
+static int exword_pcm_claim(struct exword_audio *a, struct snd_pcm_substream *substream,
+			    bool capture)
+{
+	int ret = 0;
+
+	mutex_lock(&a->hw_lock);
+	if (a->substream) {
+		ret = -EBUSY;	/* SAI0 plays or records, never both (stock behaviour) */
+	} else {
+		a->substream = substream;
+		a->capture = capture;
+	}
+	mutex_unlock(&a->hw_lock);
+	return ret;
+}
+
+static int exword_cap_open(struct snd_pcm_substream *substream)
+{
+	struct exword_audio *a = snd_pcm_substream_chip(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	int ret;
+
+	ret = exword_pcm_claim(a, substream, true);
+	if (ret)
+		return ret;
+
+	runtime->hw = exword_cap_hw;
+	snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
+				   &exword_cap_rate_constraints);
+	snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
+				   DMA_RX_MINOR_BYTES);
+	snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_BYTES,
+				   DMA_RX_MINOR_BYTES);
+	return 0;
+}
+
+static int exword_cap_prepare(struct snd_pcm_substream *substream)
+{
+	struct exword_audio *a = snd_pcm_substream_chip(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	u64 period_ns;
+	int ret = 0;
+
+	mutex_lock(&a->hw_lock);
+	exword_m4_wakelock(a, true);
+	exword_sai0_rx_edma_stop(a);
+
+	a->dma_addr = runtime->dma_addr;
+	a->dma_buf_bytes = snd_pcm_lib_buffer_bytes(substream);
+	a->period_bytes = snd_pcm_lib_period_bytes(substream);
+	a->last_period = 0;
+
+	period_ns = div_u64((u64)runtime->period_size * 1000000000ULL, runtime->rate);
+	period_ns = clamp_t(u64, period_ns / 2, 2000000ULL, 10000000ULL);
+	a->period_kt = ns_to_ktime(period_ns);
+
+	/* Same order as the proven playback path: SAI0 clocks first, then codec */
+	exword_sai0_rx_edma_configure(a, runtime->rate, a->dma_addr, a->dma_buf_bytes);
+	usleep_range(5000, 10000);
+
+	if (!a->codec_on || !a->codec_capture || a->active_rate != runtime->rate) {
+		exword_codec_power_off_locked(a);
+		ret = exword_codec_capture_on_locked(a, runtime->rate);
+		if (!ret)
+			dev_info(a->dev, "Mic capture ready: %u Hz mono, gain step %d\n",
+				 runtime->rate, a->mic_gain);
+	}
+	mutex_unlock(&a->hw_lock);
+	return ret;
+}
+
+static int exword_cap_trigger(struct snd_pcm_substream *substream, int cmd)
+{
+	struct exword_audio *a = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+		spin_lock_irqsave(&a->lock, flags);
+		a->running = true;
+		a->last_period = 0;
+		exword_sai0_rx_edma_start(a);
+		hrtimer_start(&a->period_timer, a->period_kt, HRTIMER_MODE_REL);
+		spin_unlock_irqrestore(&a->lock, flags);
+		return 0;
+
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		spin_lock_irqsave(&a->lock, flags);
+		a->running = false;
+		exword_sai0_rx_edma_stop(a);
+		spin_unlock_irqrestore(&a->lock, flags);
+		hrtimer_try_to_cancel(&a->period_timer);
+		return 0;
+
+	default:
+		return -EINVAL;
+	}
+}
+
 static int exword_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct exword_audio *a = snd_pcm_substream_chip(substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
+	int ret;
+
+	ret = exword_pcm_claim(a, substream, false);
+	if (ret)
+		return ret;
 
 	runtime->hw = exword_pcm_hw;
 	snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
@@ -688,8 +1080,6 @@ static int exword_pcm_open(struct snd_pcm_substream *substream)
 				   DMA_MINOR_BYTES);
 	snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_BYTES,
 				   DMA_MINOR_BYTES);
-
-	a->substream = substream;
 	return 0;
 }
 
@@ -699,10 +1089,11 @@ static int exword_pcm_close(struct snd_pcm_substream *substream)
 
 	hrtimer_cancel(&a->period_timer);
 	mutex_lock(&a->hw_lock);
-	exword_sai0_edma_stop(a);
+	exword_stream_stop(a);
 	exword_codec_power_off_locked(a);
 	exword_m4_wakelock(a, false);
 	a->substream = NULL;
+	a->capture = false;
 	mutex_unlock(&a->hw_lock);
 	return 0;
 }
@@ -739,7 +1130,7 @@ static int exword_pcm_prepare(struct snd_pcm_substream *substream)
 	usleep_range(5000, 10000);
 
 	want_hp = exword_want_hp(a);
-	if (!a->codec_on || a->active_rate != runtime->rate ||
+	if (!a->codec_on || a->codec_capture || a->active_rate != runtime->rate ||
 	    a->active_ch != runtime->channels || a->active_hp != want_hp) {
 		exword_codec_power_off_locked(a);
 		ret = exword_codec_power_on_locked(a, runtime->rate,
@@ -792,6 +1183,14 @@ static const struct snd_pcm_ops exword_pcm_ops = {
 	.close   = exword_pcm_close,
 	.prepare = exword_pcm_prepare,
 	.trigger = exword_pcm_trigger,
+	.pointer = exword_pcm_pointer,
+};
+
+static const struct snd_pcm_ops exword_cap_ops = {
+	.open    = exword_cap_open,
+	.close   = exword_pcm_close,
+	.prepare = exword_cap_prepare,
+	.trigger = exword_cap_trigger,
 	.pointer = exword_pcm_pointer,
 };
 
@@ -862,6 +1261,39 @@ static int exword_mute_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_value 
 	return changed;
 }
 
+static int exword_mic_info(struct snd_kcontrol *kctl, struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = MAX_MIC_STEP;
+	return 0;
+}
+
+static int exword_mic_get(struct snd_kcontrol *kctl, struct snd_ctl_elem_value *uval)
+{
+	struct exword_audio *a = snd_kcontrol_chip(kctl);
+
+	uval->value.integer.value[0] = a->mic_gain;
+	return 0;
+}
+
+static int exword_mic_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_value *uval)
+{
+	struct exword_audio *a = snd_kcontrol_chip(kctl);
+	int v = clamp_t(long, uval->value.integer.value[0], 0, MAX_MIC_STEP);
+	int changed = 0;
+
+	mutex_lock(&a->hw_lock);
+	if (a->mic_gain != v) {
+		a->mic_gain = v;
+		exword_apply_mic_gain_locked(a);
+		changed = 1;
+	}
+	mutex_unlock(&a->hw_lock);
+	return changed;
+}
+
 static const char * const exword_route_names[] = { "Auto", "Speaker", "Headphone" };
 
 static int exword_route_info(struct snd_kcontrol *kctl, struct snd_ctl_elem_info *uinfo)
@@ -889,7 +1321,7 @@ static int exword_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_value
 	mutex_lock(&a->hw_lock);
 	if (a->route != (enum exword_route)item) {
 		a->route = (enum exword_route)item;
-		if (a->codec_on) {
+		if (a->codec_on && !a->codec_capture) {
 			bool hp = exword_want_hp(a);
 			if (hp != a->active_hp) {
 				exword_codec_power_off_locked(a);
@@ -916,6 +1348,13 @@ static const struct snd_kcontrol_new exword_controls[] = {
 		.info  = exword_mute_info,
 		.get   = exword_mute_get,
 		.put   = exword_mute_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name  = "Mic Capture Volume",
+		.info  = exword_mic_info,
+		.get   = exword_mic_get,
+		.put   = exword_mic_put,
 	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -948,6 +1387,7 @@ static int exword_audio_probe(struct platform_device *pdev)
 	a->volume = 10;
 	a->unmuted = true;
 	a->route = ROUTE_AUTO;
+	a->mic_gain = DEFAULT_MIC_STEP;
 	mutex_init(&a->hw_lock);
 	spin_lock_init(&a->lock);
 	hrtimer_init(&a->period_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -972,15 +1412,17 @@ static int exword_audio_probe(struct platform_device *pdev)
 
 	strscpy(card->driver, "exword-audio", sizeof(card->driver));
 	strscpy(card->shortname, "EX-word Audio", sizeof(card->shortname));
-	strscpy(card->longname, "CASIO EX-word DY890 SAI0 + LPI2C3 Audio", sizeof(card->longname));
+	strscpy(card->longname, "CASIO EX-word DY890 SAI0 + LPI2C3 Audio (Speaker/Headphone/Mic)",
+		sizeof(card->longname));
 
-	ret = snd_pcm_new(card, "SAI0 PCM", 0, 1, 0, &a->pcm);
+	ret = snd_pcm_new(card, "SAI0 PCM", 0, 1, 1, &a->pcm);
 	if (ret)
 		goto err_free;
 
 	a->pcm->private_data = a;
 	strscpy(a->pcm->name, "EX-word SAI0", sizeof(a->pcm->name));
 	snd_pcm_set_ops(a->pcm, SNDRV_PCM_STREAM_PLAYBACK, &exword_pcm_ops);
+	snd_pcm_set_ops(a->pcm, SNDRV_PCM_STREAM_CAPTURE, &exword_cap_ops);
 	snd_pcm_set_managed_buffer_all(a->pcm, SNDRV_DMA_TYPE_DEV, &pdev->dev,
 				       32768, 65536);
 
@@ -998,8 +1440,8 @@ static int exword_audio_probe(struct platform_device *pdev)
 	schedule_delayed_work(&a->jack_work, msecs_to_jiffies(500));
 
 	dev_info(&pdev->dev,
-		 "EX-word ALSA audio ready (SAI0 + eDMA0 + Codec 0x1A, hp=%d, vol=%d/15)\n",
-		 exword_hp_inserted(a) ? 1 : 0, a->volume);
+		 "EX-word ALSA audio ready (SAI0 TX/RX + eDMA0 + Codec 0x1A, hp=%d, vol=%d/15, mic=%d/7)\n",
+		 exword_hp_inserted(a) ? 1 : 0, a->volume, a->mic_gain);
 	return 0;
 
 err_free:
@@ -1016,11 +1458,46 @@ static void exword_audio_remove(struct platform_device *pdev)
 	hrtimer_cancel(&a->period_timer);
 	mutex_lock(&a->hw_lock);
 	exword_sai0_edma_stop(a);
+	exword_sai0_rx_edma_stop(a);
 	exword_codec_power_off_locked(a);
 	exword_m4_wakelock(a, false);
 	mutex_unlock(&a->hw_lock);
 	snd_card_free(card);
 }
+
+/*
+ * The PCM core suspends running streams first (TRIGGER_SUSPEND); here the codec,
+ * amp rail and the M4 SEMA42 wakelock are released so M4 can drop to VLPS.
+ * Streams resume via snd_pcm_prepare(), which powers the codec up again.
+ */
+static int exword_audio_suspend(struct device *dev)
+{
+	struct snd_card *card = dev_get_drvdata(dev);
+	struct exword_audio *a = card->private_data;
+
+	cancel_delayed_work_sync(&a->jack_work);
+	hrtimer_cancel(&a->period_timer);
+	mutex_lock(&a->hw_lock);
+	a->running = false;
+	exword_sai0_edma_stop(a);
+	exword_sai0_rx_edma_stop(a);
+	exword_codec_power_off_locked(a);
+	exword_m4_wakelock(a, false);
+	mutex_unlock(&a->hw_lock);
+	return 0;
+}
+
+static int exword_audio_resume(struct device *dev)
+{
+	struct snd_card *card = dev_get_drvdata(dev);
+	struct exword_audio *a = card->private_data;
+
+	schedule_delayed_work(&a->jack_work, msecs_to_jiffies(500));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(exword_audio_pm_ops,
+				exword_audio_suspend, exword_audio_resume);
 
 static const struct of_device_id exword_audio_of_match[] = {
 	{ .compatible = "casio,exword-audio" },
@@ -1034,6 +1511,7 @@ static struct platform_driver exword_audio_driver = {
 	.driver = {
 		.name           = "exword-audio",
 		.of_match_table = exword_audio_of_match,
+		.pm             = pm_sleep_ptr(&exword_audio_pm_ops),
 	},
 };
 module_platform_driver(exword_audio_driver);
