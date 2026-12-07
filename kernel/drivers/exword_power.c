@@ -16,6 +16,16 @@
  *                    Alkaline: 598 / 640 / 726
  *                    Ni-MH:    598 / 655 / 703
  *
+ * Suspend to RAM (echo mem > /sys/power/state):
+ *   The Power key (PTB6, row PTB2 driven LOW) and the lid Hall sensor (PTB7)
+ *   are M4-domain pins; A7's GIC never sees them. Instead of handing them back
+ *   to M4 (which resets the system on key/lid events), .enter() parks the A7
+ *   in SMC1 STOP (STOPM=STOP, PSTOPO=PSTOP1: system + bus clocks gated, same
+ *   mode as mainline cpuidle-imx7ulp) and arms the suspended TPM5 clockevent
+ *   channel for a 50 ms wakeup. Each wakeup samples PTB6/PTB7 in a few us and
+ *   re-enters STOP unless the Power key was pressed or the lid was opened.
+ *   cpufreq has already parked the A7 on 48 MHz FIRC in RUN (1.00 V).
+ *
  * Exposes standard Linux power_supply sysfs nodes:
  *   /sys/class/power_supply/exword-usb/      (type=USB, online=0|1)
  *   /sys/class/power_supply/exword-battery/  (type=Battery, present, status,
@@ -23,6 +33,7 @@
  *                                             technology, raw_adc, battery_type)
  */
 #include <linux/bcd.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -31,13 +42,16 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
 #include <linux/rtc.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
+#include <asm/proc-fns.h>
 
 void __weak exword_drm_panel_poweroff(void) { }
 void __weak exword_kbd_prepare_poweroff(void) { }
@@ -88,8 +102,12 @@ void __weak exword_kbd_prepare_poweroff(void) { }
 #define MUB_SR_TE2       BIT(21)
 #define MUB_POWEROFF_MAGIC 0x40CA55AAu
 
+#define PTB_PDOR_OFF     0x40u
+#define PTB_PSOR_OFF     0x44u
 #define PTB_PCOR_OFF     0x48u
 #define PTB_PDIR_OFF     0x50u
+#define PTB6_PWR_BIT     BIT(6)   /* Power key column, LOW = pressed (row PTB2 LOW) */
+#define PTB7_LID_BIT     BIT(7)   /* Hall sensor, HIGH = lid open */
 #define PTB11_BL_BIT     BIT(11)
 #define PTB12_MUX_OFF    0xB0u
 #define PCC1_ADC1_OFF    0xB4u
@@ -106,6 +124,36 @@ void __weak exword_kbd_prepare_poweroff(void) { }
 #define LPADC_CMDL1      0x100u
 #define LPADC_CMDH1      0x104u
 #define LPADC_RESFIFO    0x300u
+
+/* SMC1 PMCTRL fields (RUNM @ 9:8 is the CCF "arm" mux, left untouched) */
+#define SMC1_PMCTRL_OFF      0x10u
+#define SMC1_PMSTAT_OFF      0x18u
+#define SMC1_STOPM_MASK      GENMASK(2, 0)
+#define SMC1_PSTOPO_MASK     GENMASK(17, 16)
+#define SMC1_PSTOPO_PSTOP1   (1u << 16)  /* STOP: system + bus clocks gated */
+
+/* TPM (timer-imx-tpm.c layout) used as the suspend wakeup tick */
+#define TPM_SC               0x10u
+#define TPM_CNT              0x14u
+#define TPM_MOD              0x18u
+#define TPM_STATUS           0x1Cu
+#define TPM_STATUS_CH0F      BIT(0)
+#define TPM_C0SC             0x20u
+#define TPM_C0SC_CHIE        BIT(6)
+#define TPM_C0SC_MODE_MASK   0x3Cu
+#define TPM_C0SC_SW_COMPARE  (0x4u << 2)
+#define TPM_C0V              0x24u
+
+#define SUSPEND_POLL_MS      50u
+#define PWR_KEY_SAMPLES      1u   /* one 50 ms sample already spans contact bounce */
+#define LID_SAMPLES          2u   /* Hall output near threshold: require 100 ms */
+
+enum exword_wake_reason {
+	WAKE_NONE = 0,
+	WAKE_POWER_KEY,
+	WAKE_LID_OPEN,
+	WAKE_NO_TIMER,
+};
 
 /* Calibration & thresholds (verified against stock 0x60163504 & 0x6005d788) */
 #define LPADC_VREF_UV        3300000u  /* 3.300 V reference */
@@ -157,6 +205,8 @@ struct exword_power {
 	void __iomem *pmc1;
 	void __iomem *smc1;
 	void __iomem *boot_sram;
+	void __iomem *tpm;          /* TPM5 clockevent, borrowed during .enter() */
+	u32 tpm_ticks_per_ms;
 
 	struct power_supply *psy_batt;
 	struct power_supply *psy_usb;
@@ -175,6 +225,9 @@ struct exword_power {
 	u16 raw_adc10;
 	int voltage_uv;
 	int capacity;
+
+	enum exword_wake_reason wake_reason;
+	unsigned int suspend_polls;
 };
 
 static int interpolate_capacity(u16 adc10, const struct adc_pct_point *pts, size_t n)
@@ -816,6 +869,177 @@ halt:
 	}
 }
 
+/* ---------------- Suspend to RAM (SMC1 STOP + Power key / lid polling) ---------------- */
+#ifdef CONFIG_SUSPEND
+
+static void exword_tpm_arm(struct exword_power *ep, u32 ticks)
+{
+	u32 mod = readl_relaxed(ep->tpm + TPM_MOD);	/* 2^width - 1, free-running */
+	u32 val;
+
+	if (mod != U32_MAX)
+		ticks = min(ticks, mod >> 1);
+	writel_relaxed(TPM_STATUS_CH0F, ep->tpm + TPM_STATUS);
+	writel_relaxed((readl_relaxed(ep->tpm + TPM_CNT) + ticks) & mod, ep->tpm + TPM_C0V);
+	val = readl_relaxed(ep->tpm + TPM_C0SC) & ~TPM_C0SC_MODE_MASK;
+	writel_relaxed(val | TPM_C0SC_SW_COMPARE | TPM_C0SC_CHIE, ep->tpm + TPM_C0SC);
+}
+
+static void exword_tpm_disarm(struct exword_power *ep)
+{
+	u32 val = readl_relaxed(ep->tpm + TPM_C0SC);
+
+	/* Same as tpm_set_state_shutdown(); tick_resume() re-programs it */
+	writel_relaxed(val & ~(TPM_C0SC_MODE_MASK | TPM_C0SC_CHIE), ep->tpm + TPM_C0SC);
+	writel_relaxed(TPM_STATUS_CH0F, ep->tpm + TPM_STATUS);
+}
+
+static void exword_stop_wfi(struct exword_power *ep)
+{
+	u32 pmctrl = readl_relaxed(ep->smc1 + SMC1_PMCTRL_OFF);
+
+	writel_relaxed((pmctrl & ~(SMC1_STOPM_MASK | SMC1_PSTOPO_MASK)) | SMC1_PSTOPO_PSTOP1,
+		       ep->smc1 + SMC1_PMCTRL_OFF);
+	(void)readl_relaxed(ep->smc1 + SMC1_PMCTRL_OFF);
+	cpu_do_idle();		/* dsb + wfi: woken by the pending TPM5 GIC SPI */
+	writel_relaxed(pmctrl, ep->smc1 + SMC1_PMCTRL_OFF);
+	(void)readl_relaxed(ep->smc1 + SMC1_PMCTRL_OFF);
+}
+
+static int exword_suspend_enter(suspend_state_t state)
+{
+	struct exword_power *ep = exword_power_instance;
+	unsigned int pwr_cnt = 0, lid_cnt = 0;
+	bool pwr_released, lid_was_closed, bl_was_on;
+	u32 pdir;
+
+	if (!ep)
+		return -ENODEV;
+
+	/* Fallback for the CUI fbdev build: DRM already blanked the panel otherwise */
+	bl_was_on = !!(readl_relaxed(ep->rgpio0 + PTB_PDOR_OFF) & PTB11_BL_BIT);
+	if (bl_was_on)
+		writel_relaxed(PTB11_BL_BIT, ep->rgpio0 + PTB_PCOR_OFF);
+
+	pdir = readl_relaxed(ep->rgpio0 + PTB_PDIR_OFF);
+	pwr_released = !!(pdir & PTB6_PWR_BIT);
+	lid_was_closed = !(pdir & PTB7_LID_BIT);
+	ep->wake_reason = WAKE_NONE;
+	ep->suspend_polls = 0;
+
+	if (!ep->tpm) {
+		/* No wakeup timer: plain WFI, any non-suspended IRQ wakes us */
+		cpu_do_idle();
+		ep->wake_reason = WAKE_NO_TIMER;
+		goto out;
+	}
+
+	while (ep->wake_reason == WAKE_NONE) {
+		exword_tpm_arm(ep, SUSPEND_POLL_MS * ep->tpm_ticks_per_ms);
+		exword_stop_wfi(ep);
+		exword_tpm_disarm(ep);
+		ep->suspend_polls++;
+
+		pdir = readl_relaxed(ep->rgpio0 + PTB_PDIR_OFF);
+
+		/* Power key: must be seen released once, then pressed */
+		if (pdir & PTB6_PWR_BIT) {
+			pwr_released = true;
+			pwr_cnt = 0;
+		} else if (pwr_released && ++pwr_cnt >= PWR_KEY_SAMPLES) {
+			ep->wake_reason = WAKE_POWER_KEY;
+		}
+
+		/* Lid: wake on a debounced closed -> open transition */
+		if (!(pdir & PTB7_LID_BIT)) {
+			lid_was_closed = true;
+			lid_cnt = 0;
+		} else if (lid_was_closed && ++lid_cnt >= LID_SAMPLES) {
+			ep->wake_reason = WAKE_LID_OPEN;
+		}
+	}
+
+out:
+	if (bl_was_on)
+		writel_relaxed(PTB11_BL_BIT, ep->rgpio0 + PTB_PSOR_OFF);
+	return 0;
+}
+
+static void exword_suspend_wake(void)
+{
+	struct exword_power *ep = exword_power_instance;
+	static const char * const names[] = {
+		[WAKE_NONE] = "none",
+		[WAKE_POWER_KEY] = "power key",
+		[WAKE_LID_OPEN] = "lid opened",
+		[WAKE_NO_TIMER] = "interrupt (no TPM wakeup timer)",
+	};
+
+	if (ep)
+		dev_info(ep->dev, "resumed from STOP: wake=%s after %u polls (~%u ms)\n",
+			 names[ep->wake_reason], ep->suspend_polls,
+			 ep->suspend_polls * SUSPEND_POLL_MS);
+}
+
+static const struct platform_suspend_ops exword_suspend_ops = {
+	.valid = suspend_valid_only_mem,
+	.enter = exword_suspend_enter,
+	.wake  = exword_suspend_wake,
+};
+
+/*
+ * Borrow the TPM5 clockevent (fsl,imx7ulp-tpm) as the STOP wakeup tick: it is
+ * shut down by tick_suspend() before .enter() and its IRQ is IRQF_TIMER, so the
+ * GIC line stays enabled. Counter rate = "per" clock / SC prescaler.
+ */
+static void exword_power_setup_wake_timer(struct exword_power *ep)
+{
+	struct device_node *np;
+	struct clk *per;
+	unsigned long rate;
+	u32 prescale;
+
+	np = of_find_compatible_node(NULL, NULL, "fsl,imx7ulp-tpm");
+	if (!np)
+		return;
+
+	per = of_clk_get_by_name(np, "per");
+	ep->tpm = of_iomap(np, 0);
+	of_node_put(np);
+	if (IS_ERR(per))
+		goto fail;
+	rate = clk_get_rate(per);
+	clk_put(per);
+	if (!ep->tpm)
+		goto fail;
+
+	prescale = readl_relaxed(ep->tpm + TPM_SC) & 0x7u;
+	ep->tpm_ticks_per_ms = (u32)((rate >> prescale) / 1000u);
+	if (!ep->tpm_ticks_per_ms)
+		goto fail;
+
+	dev_info(ep->dev, "suspend wakeup tick: TPM5 %lu Hz / %u -> %u ticks/ms, poll %u ms\n",
+		 rate, 1u << prescale, ep->tpm_ticks_per_ms, SUSPEND_POLL_MS);
+	return;
+
+fail:
+	if (ep->tpm)
+		iounmap(ep->tpm);
+	ep->tpm = NULL;
+	dev_warn(ep->dev, "TPM5 wakeup timer unavailable: suspend wakes on IRQs only\n");
+}
+
+static void exword_power_setup_suspend(struct exword_power *ep)
+{
+	if (!ep->smc1 || !ep->rgpio0)
+		return;
+	exword_power_setup_wake_timer(ep);
+	suspend_set_ops(&exword_suspend_ops);
+}
+#else
+static void exword_power_setup_suspend(struct exword_power *ep) { }
+#endif /* CONFIG_SUSPEND */
+
 /* ---------------- Hardware Reset (WDOG0 + Casio 0x20007810 boot magic) ---------------- */
 
 static void exword_fire_wdog(void __iomem *wdog)
@@ -1010,6 +1234,8 @@ static int exword_power_probe(struct platform_device *pdev)
 		ep->rtc = NULL;
 	}
 
+	exword_power_setup_suspend(ep);
+
 	ep->restart_nb.notifier_call = exword_restart_handler;
 	ep->restart_nb.priority = 200;
 	ret = register_restart_handler(&ep->restart_nb);
@@ -1035,7 +1261,29 @@ static void exword_power_remove(struct platform_device *pdev)
 	exword_power_instance = NULL;
 	unregister_restart_handler(&ep->restart_nb);
 	cancel_delayed_work_sync(&ep->poll_work);
+	if (ep->tpm)
+		iounmap(ep->tpm);
 }
+
+/* Battery polling is a plain system_wq work: keep it off the M4 ADC while asleep */
+static int exword_power_pm_suspend(struct device *dev)
+{
+	struct exword_power *ep = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&ep->poll_work);
+	return 0;
+}
+
+static int exword_power_pm_resume(struct device *dev)
+{
+	struct exword_power *ep = dev_get_drvdata(dev);
+
+	schedule_delayed_work(&ep->poll_work, msecs_to_jiffies(500));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(exword_power_pm_ops,
+				exword_power_pm_suspend, exword_power_pm_resume);
 
 static const struct of_device_id exword_power_of_match[] = {
 	{ .compatible = "casio,exword-power" },
@@ -1049,6 +1297,7 @@ static struct platform_driver exword_power_driver = {
 	.driver = {
 		.name           = "exword-power",
 		.of_match_table = exword_power_of_match,
+		.pm             = pm_sleep_ptr(&exword_power_pm_ops),
 	},
 };
 module_platform_driver(exword_power_driver);

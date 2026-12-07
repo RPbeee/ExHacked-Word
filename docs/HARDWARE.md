@@ -114,6 +114,9 @@
 - **M4 共存の重要仕様**: M4 側でキー割込が発火すると Linux 稼働中の A7 をハング/リセットさせるため、ドライバ初期化時に `PCTLA` / `PCTLB` の列ピン割込を無効化（M4 `0x1ffdb5d4` と同一）してから A7 側で 15ms 周期ポーリング走査する。
 - **列ピン (8本, 入力, `0x1ffd0d48` [0..7])**: `PTB6` (電源キー専用), `PTA3`, `PTA13`, `PTA14`, `PTA18`, `PTA19`, `PTA23`, `PTA31`
 - **行ピン (9本, 出力, `0x1ffd0d48` [8..16])**: 48 キー配置表は M4 `@0x1ffd0e14` から抽出済み（[exword_mukbd.c](../kernel/drivers/exword_mukbd.c)）。
+- **蓋開閉センサー (Hall)**: **`PTB7`** (`RGPIO0 0x4100F050` bit7: `1` = 開, `0` = 閉; M4 `0x1ffd7718` / 起動判定 `0x1ffe2612`)。
+  - M4 側: `PCTLB_PCR7` (`0x4104001C`) を `0x000B0000`（両エッジ, `0x1ffd772a`）/ `0x000A0000`（立下り, `0x1ffd775c`）で使用、ISR `0x1ffd7782` は状態を共有 OCRAM `0x2F029204+0x80`（開 = `0xFFFFFFFF`）へ記録し、蓋監視フラグ `0x1ffea028` が立っていれば A7 へ MU 通知 / 電源タスクへイベント。
+  - 蓋監視の ON/OFF は MU コマンド **`0x8002`**（`arg≠0` で有効, `arg=0` で無効; ディスパッチャ `0x1ffd5510` → `0x1ffd7844`）。Linux は起動時に `arg=0` ＋ `PCR7=0` で抑止（*実機未検証*）。
 
 ### 7.2 Wi-Fi (`ATWINC1510-MR210PB` / `LPSPI2`)
 - **モジュール**: Microchip/Atmel `ATWINC1510-MR210PB`（`ATWINC1500B`, `chip_id=0x001003a0`, `rf_rev=0x1`, 内蔵 FW `19.6.7`, **Ethernet Bypass Mode** 対応）。
@@ -122,6 +125,7 @@
   - `PTF6` (`RGPIO1 0x400F00C4/C8` bit6): CHIP_EN / 電源制御 1
   - `PTA0` (`RGPIO0 0x4100F004/08` bit0): RESETN / 電源制御 2
   - `PTF0` (`RGPIO1 0x400F00D0` bit0): IRQN (Active-Low)
+- **純正電源 OFF 手順 (`0x601c94c4` / `0x601d31bc`)**: `PTA0` LOW（PDIR 確認）→ 50ms → `PTF6` LOW → 50ms → 共有 OCRAM `0x2F029204+0x98 = 0` → PMIC `0x4B` reg **`0x1B = 0xEE`** → 50ms。電源 ON (`0x601c92e8`) は `0x1B = 0xEA` → 50ms → `PTF6` HIGH → 100ms → `PTA0` HIGH → 10ms。
 - **SPI バス (`LPSPI2 @ 0x40290000`)**:
   - ピン (`IOMUXC1`): `PTF8`=SIN (ALT3), `PTF9`=SOUT (ALT3), `PTF10`=SCK (ALT3), `PTF5`=CS (GPIO)
   - **独立クロック (`PCC2_LPSPI2 @ 0x403F00A4`)**: 純正の `nic1_bus_clk` (`PCS=5`) だと A7 CPUfreq 変更時に SPI クロックが変動するため、Linux ドライバでは **`FIRC_BUS_CLK` (`PCS=3`, 48 MHz 固定, SCK=8 MHz)** を選択し CPUfreq から完全独立化済み。
@@ -147,6 +151,10 @@
   - フォーマット: **Left-Justified 16-bit (`S16_LE`)**, 32-bit スロット (`TCR4=0x10011F11`, `TCR5=0x1F1F0F00`), Master BCLK/FS (`TCR2=0x07000000 | div`)。対応レート: 16 / 24 / 32 / 48 kHz、1ch / 2ch。
 - **ハードウェア DMA (`eDMA0 @ 0x41008000` + `DMAMUX0 @ 0x41020000`)**:
   - `DMAMUX0 CH0 = 0x8000002C`（ソース 44 = `SAI0 TX`）、`TCD0 @ 0x41009000` でリングバッファ自動循環 (`SLAST = -buf_bytes`, `DREQ=0`)。
+- **マイク録音（純正 M4 録音モード, *実機未検証*）**:
+  - Codec: mode 5 表 `0x1ffe386c` (16) + `0x1ffe3914` (55)、パッチ `0x1ffe2c40`、末尾 `0x210E` / `0x0D06` / `0x1301`。マイクゲイン表 `0x1ffe3a80` (`00 3B 4E 56 5E 66 6E 76`, 既定 index 3)。
+  - `SAI0 RX` (非同期マスター): `RCR1=8`, `RCR2=0x07000000|DIV`（16k:`5` / 32k:`2` / 48k:`1`）, `RCR3=0x00010000`, `RCR4=0x00011F11`, `RCR5=0x1F1F0F00`, `RMR=1`（モノラル）, `RCSR=0x02000001`→`0x82000001`。
+  - `DMAMUX0 CH1 = 0x8000002B`（ソース 43 = `SAI0 RX`）, `eDMA0 TCD1 @ 0x41009020`: `SADDR=0x410370A0 (RDR0)`, `SOFF=0`, `ATTR=0x0101`, `NBYTES=16`, `DOFF=2`。
 - **M4 ディープスリープ抑止 (`SEMA42_0 GATE0 @ 0x4101B000`) ★最重要発見**:
   - M4 `IdleTask` (`0x1ffda066` → `0x1ffd54a4`) は `SEMA42_0 GATE0` が `0`（未ロック）だと M4 ドメインを **`VLPS/STOP` ディープスリープ**（`SMC0_PMCTRL=2`, `SLEEPDEEP=1`）に入れ、`APLL` / `SAI0` / `eDMA0` クロックを約 90% の時間停止させる。
   - 音声再生中は A7 ドメイン値 **`2`** を `0x4101B000` に書き込んでロック（純正 A7 `0x6017aed4` と同一）することで M4 を通常 `WAIT` に留め、終了時に `0` で解放して省電力へ戻す。
@@ -154,3 +162,7 @@
 ### 7.5 CPU 周波数スケーリング (`SCG1` / `SMC1` / `PMC1`)
 - 標準 RUN モード最大 **475.2 MHz**（`SPLL` 経由）、純正 HSRUN モード **678.86 MHz**、実験的 HSRUN モード **720 MHz** に対応（[exword_cpufreq.c](../kernel/drivers/exword_cpufreq.c)）。
 
+### 7.6 サスペンド to RAM（`SMC1` / `TPM5`, *実機未検証*）
+- **純正 A7 低電力エントリ (`0x600b0ef4`, SRAM 再配置実行)**: `PMC1+0x14 &= ~BIT(28)` → `SMC1_PMCTRL (0x40410010)`: `STOPM[2:0] = 2 (VLPS)`, bit[9:8] クリア → 条件付きで `MU_B_TR3 = 0x40CA55AA` → `DSB; WFI`。復帰は M4 からの MU 割込が前提。
+- **`SMC1_PMCTRL` ビット配置**（mainline `pm-imx7ulp.c` と照合）: `STOPM[2:0]`, `RUNM[9:8]`（CCF の `arm` mux = HSRUN 切替）, `PSTOPO[17:16]`（`1` = PSTOP1: システム/バスクロック停止, `3` = PSTOP3）。
+- **Linux の方式**: `STOPM = STOP` + `PSTOPO = PSTOP1` で `WFI`。起床源は `TPM5 @ 0x40260000`（`fsl,imx7ulp-tpm`, GIC SPI 22, `per` クロック ÷ `SC` プリスケーラ）のチャネル0 ソフトウェアコンペア 50ms。起床ごとに `PTB6`（電源キー, 行 `PTB2` LOW 駆動時に押下で LOW）と `PTB7`（蓋）を読み、該当しなければ再度 STOP へ。

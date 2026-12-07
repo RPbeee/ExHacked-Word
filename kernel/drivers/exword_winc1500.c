@@ -15,6 +15,11 @@
  * Uses the stock 19.6.7 M2M firmware in Ethernet Bypass Mode (M2M_WIFI_MODE_ETHERNET)
  * without touching the WINC1500's internal SPI flash, so stock Casio Wi-Fi stays intact.
  *
+ * Suspend: the WINC1500 is fully powered down with the exact stock sequence
+ * (0x601c94c4: PTA0 LOW -> 50 ms -> PTF6 LOW -> 50 ms -> PMIC 0x4B reg 0x1B = 0xEE).
+ * On resume the worker thread powers it up again, reboots the M2M firmware in
+ * Ethernet Bypass Mode and re-joins the last requested network.
+ *
  * Control via sysfs on wlan0 (or /bin/wifi helper):
  *   echo 1 > /sys/class/net/wlan0/winc_scan
  *   cat      /sys/class/net/wlan0/winc_scan
@@ -23,6 +28,7 @@
  */
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/freezer.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
@@ -31,6 +37,7 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -165,6 +172,11 @@ struct exword_winc {
 	bool crc_off;
 	bool hw_ready;
 	bool connected;
+	bool suspended;      /* hardware powered down for system suspend */
+	bool need_reinit;    /* worker must power up + reboot firmware */
+	bool have_creds;     /* re-join saved_ssid after resume */
+	char saved_ssid[33];
+	char saved_pass[65];
 	u32 chip_id;
 	u8 mac_addr[ETH_ALEN];
 
@@ -1039,16 +1051,37 @@ static void winc_do_connect(struct exword_winc *w, const char *ssid, const char 
 	}
 }
 
+static int winc_hw_power_on(struct exword_winc *w);
+static int winc_reinit_locked(struct exword_winc *w);
+
 static int winc_worker_fn(void *arg)
 {
 	struct exword_winc *w = arg;
 	unsigned int idle_ticks = 0;
 
+	set_freezable();
 	while (!kthread_should_stop() && !w->stop_worker) {
 		bool did_work = false;
 		bool irqn_low;
 
+		try_to_freeze();
 		mutex_lock(&w->bus_lock);
+
+		if (w->suspended) {
+			mutex_unlock(&w->bus_lock);
+			msleep(20);
+			continue;
+		}
+		if (w->need_reinit) {
+			int ret = winc_reinit_locked(w);
+
+			mutex_unlock(&w->bus_lock);
+			if (ret) {
+				dev_err(w->dev, "WINC1500 re-init after resume failed: %d (retrying)\n", ret);
+				msleep(1000);
+			}
+			continue;
+		}
 
 		if (w->pending_disconnect) {
 			w->pending_disconnect = false;
@@ -1217,6 +1250,7 @@ static ssize_t winc_connect_store(struct device *dev, struct device_attribute *a
 	mutex_lock(&w->bus_lock);
 	if (tmp[0] == '\0' || strcmp(tmp, "disconnect") == 0) {
 		w->pending_disconnect = true;
+		w->have_creds = false;
 	} else {
 		sp = strchr(tmp, ' ');
 		if (sp) {
@@ -1228,6 +1262,9 @@ static ssize_t winc_connect_store(struct device *dev, struct device_attribute *a
 			w->req_pass[0] = '\0';
 		}
 		w->pending_connect = true;
+		strscpy(w->saved_ssid, w->req_ssid, sizeof(w->saved_ssid));
+		strscpy(w->saved_pass, w->req_pass, sizeof(w->saved_pass));
+		w->have_creds = true;
 	}
 	mutex_unlock(&w->bus_lock);
 	return count;
@@ -1304,6 +1341,105 @@ static int winc_hw_power_on(struct exword_winc *w)
 	lpspi2_init(w);
 	return 0;
 }
+
+/* Exact stock power-down (0x601c94c4 / 0x601d31bc) */
+static void winc_hw_power_off(struct exword_winc *w)
+{
+	int tries;
+
+	writel_relaxed(BIT(0), w->rgpio0 + GPIO_PCOR);		/* PTA0 LOW */
+	for (tries = 1000; tries > 0; tries--) {
+		if (!(readl_relaxed(w->rgpio0 + GPIO_PDIR) & BIT(0)))
+			break;
+		udelay(10);
+	}
+	msleep(50);
+	writel_relaxed(BIT(6), w->rgpio1 + PTF_OFF + GPIO_PCOR);	/* PTF6 LOW */
+	dsb();
+	msleep(50);
+	if (lpi2c3_write_reg(w, 0x4Bu, 0x1Bu, 0xEEu))		/* 3.3 V Wi-Fi rail off */
+		dev_warn(w->dev, "PMIC LPI2C3 write 0x1B=0xEE failed\n");
+	msleep(50);
+}
+
+static int winc_reinit_locked(struct exword_winc *w)
+{
+	int ret;
+
+	winc_hw_power_on(w);
+	ret = winc_spi_protocol_init(w);
+	if (!ret)
+		ret = winc_boot_ethernet_mode(w);
+	if (ret) {
+		winc_hw_power_off(w);
+		return ret;
+	}
+
+	w->need_reinit = false;
+	w->hw_ready = true;
+	if (w->have_creds) {
+		strscpy(w->req_ssid, w->saved_ssid, sizeof(w->req_ssid));
+		strscpy(w->req_pass, w->saved_pass, sizeof(w->req_pass));
+		w->pending_connect = true;
+	}
+	netif_device_attach(w->ndev);
+	dev_info(w->dev, "WINC1500 powered up again after resume%s\n",
+		 w->have_creds ? ", re-joining saved network" : "");
+	return 0;
+}
+
+static int exword_winc_suspend(struct device *dev)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct exword_winc *w;
+
+	if (!ndev)
+		return 0;
+	w = netdev_priv(ndev);
+
+	netif_device_detach(ndev);
+	netif_carrier_off(ndev);
+	skb_queue_purge(&w->tx_queue);
+
+	mutex_lock(&w->bus_lock);
+	w->suspended = true;
+	w->connected = false;
+	w->pending_scan = false;
+	w->pending_connect = false;
+	w->pending_disconnect = false;
+	if (w->hw_ready || w->need_reinit) {
+		w->hw_ready = false;
+		winc_hw_power_off(w);
+	}
+	mutex_unlock(&w->bus_lock);
+
+	mutex_lock(&w->scan_lock);
+	w->scan_in_progress = false;
+	mutex_unlock(&w->scan_lock);
+
+	dev_info(dev, "WINC1500 powered off for suspend\n");
+	return 0;
+}
+
+static int exword_winc_resume(struct device *dev)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct exword_winc *w;
+
+	if (!ndev)
+		return 0;
+	w = netdev_priv(ndev);
+
+	/* Firmware boot takes ~0.3 s: let the (thawed) worker do it, keep resume fast */
+	mutex_lock(&w->bus_lock);
+	w->suspended = false;
+	w->need_reinit = true;
+	mutex_unlock(&w->bus_lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(exword_winc_pm_ops,
+				exword_winc_suspend, exword_winc_resume);
 
 static int exword_winc_probe(struct platform_device *pdev)
 {
@@ -1403,6 +1539,7 @@ static struct platform_driver exword_winc_driver = {
 	.driver = {
 		.name           = "exword-winc1500",
 		.of_match_table = exword_winc_of_match,
+		.pm             = pm_sleep_ptr(&exword_winc_pm_ops),
 	},
 };
 module_platform_driver(exword_winc_driver);

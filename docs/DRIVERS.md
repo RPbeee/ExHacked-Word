@@ -2,7 +2,7 @@
 
 ## 0. Linux 6.12 カスタムドライバ一覧（実機検証済み）
 
-現在 [kernel/drivers/](../kernel/drivers/) に実装され、DY890 実機で全機能動作を確認済みのドライバ群です。
+現在 [kernel/drivers/](../kernel/drivers/) に実装されたドライバ群です。★印の機能（蓋センサー・マイク録音・サスペンド）は M4/A7 純正ファーム解析とビルド確認まで完了しており、実機での動作確認はまだです（手順は [TECHNICAL_OVERVIEW.md §4.5](TECHNICAL_OVERVIEW.md#45-蓋センサーとサスペンド-to-ram-exword_mukbdc--exword_powerc-実機未検証)）。それ以外は DY890 実機で動作確認済みです。
 
 | ファイル | 対象ハードウェア | 主な実装ポイント |
 |---|---|---|
@@ -10,12 +10,12 @@
 | [exword_drm.c](../kernel/drivers/exword_drm.c) | 864×480 FlexBus MIPI-DBI LCD (`0xB0000000`, HX8398 系) + バックライト (`PTF4`/`PTB11` + `0x51`) | `panel-mipi-dbi` DRM/KMS（`/dev/dri/card0` + `/dev/fb0`）、64×64 カーソルプレーン、差分矩形 `writesl()`、`exword-backlight`（0..255 3段電流レンジ＋フリッカー防止順序）、`DISPOFF`/`SLPIN` 画面スリープ（`bl_power` & DRM DPMS 連携） |
 | [exword_fb.c](../kernel/drivers/exword_fb.c) | 864×480 RGB565 FlexBus LCD (レガシー fbdev) | `fb_deferred_io` ベースの参照用 fbdev 実装（`exword_drm` 移行後も保存） |
 | *(メインライン `etnaviv` + `xf86-video-armada`)* | Vivante GC600/GC7000NanoUltra 3D (`0x41800000`) + GC320 2D (`0x41880000`) | `PCC3_GPU3D/2D` (`NIC1_DIV`) + `CONFIG_DRM_ETNAVIV=y` + 24 MiB CMA、`/dev/dri/renderD128` にて GC600 3D (DRI3 OpenGL 2.1) ＋ GC320 2D (`etnadrm_gpu` X11 2D/`A8`/ハードウェア `Xv`) を同時稼働 |
-| [exword_mukbd.c](../kernel/drivers/exword_mukbd.c) | M4 `RGPIO0` 9×8 物理キーボードマトリクス | `PCTLA`/`PCTLB` の M4 列割込を抑止し、A7 側から 15ms 走査＋全 48 キー同時押し・Fn 層対応 |
-| [exword_touch.c](../kernel/drivers/exword_touch.c) | ROHM BU21029MUV 抵抗膜タッチパネル (`LPI2C1 @ 0x41035000`, addr `0x40`) | `PCTLB_PCR3` で M4 タッチ割込を抑止、`RGPIO0 PTB3` PENIRQ を 10ms 監視、M4 TCML (`0x1ffea3f4`) の工場キャリブレーション値を自動取得し `/dev/input/event1` 出力 |
-| [exword_winc1500.c](../kernel/drivers/exword_winc1500.c) | ATWINC1510-MR210PB Wi-Fi (`LPSPI2`) | 純正 FW 19.6.7 を Ethernet Bypass Mode で使用（SPI フラッシュ無書換）、`FIRC_BUS_CLK` 48 MHz 独立クロック化 |
-| [exword_cpufreq.c](../kernel/drivers/exword_cpufreq.c) | Cortex-A7 動的周波数制御 (`SCG1`/`SMC1`) | `327.7 MHz @ 1.00V` (RUN `powersave`/`ondemand`)〜`475.2 MHz`〜`720 MHz @ 1.125V` (HSRUN) 切替、共通 `exword_mu_rpc` 排他制御・atomic `SMC1` 待機、`casio,boot-freq-khz` 対応 |
-| [exword_power.c](../kernel/drivers/exword_power.c) | 電源監視 (`LPADC1`/`PTB19`) + PMIC RTC (`0x4B`) + `WDOG0` リセット + M4 VLLS `poweroff` | 排他制御付き共通 `exword_mu_rpc()`、`/dev/rtc0`（M4 MU `0xB004`/`0xB003` 経由の電池バックアップ BCD RTC）、`reboot`/`reboot-test`（`PCC0_WDOG0`+`0x20007810`）、`poweroff`（`PTB2`/`PTB6` 電源ボタン割込復旧＋MU `0x8003`＋A7 `VLLS`） |
-| [exword_audio.c](../kernel/drivers/exword_audio.c) | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` | ALSA PCM + Mixer（16 段階音量・ミュート・スピーカー/イヤホン自動切替）、`SEMA42_0 GATE0` M4 覚醒ロック |
+| [exword_mukbd.c](../kernel/drivers/exword_mukbd.c) | M4 `RGPIO0` 9×8 物理キーボードマトリクス + 蓋 Hall センサー (`PTB7`) | `PCTLA`/`PCTLB` の M4 列割込を抑止し、A7 側から 15ms 走査＋全 48 キー同時押し・Fn 層対応。★蓋: MU `0x8002`(arg=0) で M4 蓋監視停止＋`PCTLB_PCR7` 抑止、`SW_LID` 公開・閉じで LCD スリープ（*実機未検証*） |
+| [exword_touch.c](../kernel/drivers/exword_touch.c) | ROHM BU21029MUV 抵抗膜タッチパネル (`LPI2C1 @ 0x41035000`, addr `0x40`) | `PCTLB_PCR3` で M4 タッチ割込を抑止、`RGPIO0 PTB3` PENIRQ を 10ms 監視、M4 TCML (`0x1ffea3f4`) の工場キャリブレーション値を自動取得し `/dev/input/event1` 出力。サスペンド中はポーリング停止 |
+| [exword_winc1500.c](../kernel/drivers/exword_winc1500.c) | ATWINC1510-MR210PB Wi-Fi (`LPSPI2`) | 純正 FW 19.6.7 を Ethernet Bypass Mode で使用（SPI フラッシュ無書換）、`FIRC_BUS_CLK` 48 MHz 独立クロック化。★サスペンド時は純正手順で電源 OFF（PMIC `0x1B=0xEE`）、復帰後ワーカーが再起動＋前回 SSID へ自動再接続（*実機未検証*） |
+| [exword_cpufreq.c](../kernel/drivers/exword_cpufreq.c) | Cortex-A7 動的周波数制御 (`SCG1`/`SMC1`) | `327.7 MHz @ 1.00V` (RUN `powersave`/`ondemand`)〜`475.2 MHz`〜`720 MHz @ 1.125V` (HSRUN) 切替、共通 `exword_mu_rpc` 排他制御・atomic `SMC1` 待機、`casio,boot-freq-khz` 対応。★サスペンド時は RUN 最低段→`FIRC` 48 MHz (1.00V) へ退避し復帰時に元周波数へ戻す（*実機未検証*） |
+| [exword_power.c](../kernel/drivers/exword_power.c) | 電源監視 (`LPADC1`/`PTB19`) + PMIC RTC (`0x4B`) + `WDOG0` リセット + M4 VLLS `poweroff` | 排他制御付き共通 `exword_mu_rpc()`、`/dev/rtc0`（M4 MU `0xB004`/`0xB003` 経由の電池バックアップ BCD RTC）、`reboot`/`reboot-test`（`PCC0_WDOG0`+`0x20007810`）、`poweroff`（`PTB2`/`PTB6` 電源ボタン割込復旧＋MU `0x8003`＋A7 `VLLS`）。★`echo mem > /sys/power/state`: `suspend_set_ops()` で `SMC1 STOP`(`PSTOP1`) へ入り、`TPM5` 50ms ティックで電源キー/蓋開きを監視して復帰（*実機未検証*） |
+| [exword_audio.c](../kernel/drivers/exword_audio.c) | `SAI0` + `eDMA0` + `LPI2C3` Codec `0x1A` | ALSA PCM + Mixer（16 段階音量・ミュート・スピーカー/イヤホン自動切替）、`SEMA42_0 GATE0` M4 覚醒ロック。★マイク録音 `SNDRV_PCM_STREAM_CAPTURE`（純正 M4 録音モード: Codec mode 5 表＋`SAI0 RX`＋`eDMA0 CH1`, S16_LE mono 16/32/48 kHz, `Mic Capture Volume` 0..7）（*実機未検証*） |
 
 ---
 
