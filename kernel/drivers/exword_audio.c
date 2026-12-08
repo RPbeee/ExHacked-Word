@@ -274,31 +274,32 @@ struct exword_audio {
  * Locking GATE0 with A7 domain value 2 (verified from stock A7 0x6017aed4)
  * keeps M4 in normal WAIT mode so SAI0 + eDMA0 run continuously at 100% speed.
  */
-static void exword_m4_wakelock(struct exword_audio *a, bool hold)
+static int exword_m4_wakelock(struct exword_audio *a, bool hold)
 {
 	int tries;
 
 	if (hold == a->m4_wakelocked)
-		return;
+		return 0;
 
 	if (hold) {
-		for (tries = 10000; tries > 0; tries--) {
+		for (tries = 1000; tries > 0; tries--) {
 			writeb_relaxed(2u, a->sema42_0);
 			if (readb_relaxed(a->sema42_0) == 2u)
 				break;
-			udelay(1);
+			usleep_range(10, 20);
 		}
 		a->m4_wakelocked = (readb_relaxed(a->sema42_0) == 2u);
 	} else {
-		for (tries = 10000; tries > 0; tries--) {
+		for (tries = 1000; tries > 0; tries--) {
 			writeb_relaxed(0u, a->sema42_0);
 			if (readb_relaxed(a->sema42_0) != 2u)
 				break;
-			udelay(1);
+			usleep_range(10, 20);
 		}
 		a->m4_wakelocked = false;
 	}
 	dsb();
+	return (hold && !a->m4_wakelocked) ? -EBUSY : 0;
 }
 
 /* ---------------- LPI2C3 helper (shared safely with M4) ---------------- */
@@ -483,6 +484,14 @@ static void exword_apply_volume_locked(struct exword_audio *a)
 		audio_i2c_write(a, 0x73u, reg_val);
 		audio_i2c_write(a, 0x1Du, 0x00u);
 	}
+}
+
+/* Drop codec reset/power and amp rail; used on bring-up failure (codec_on is still false) */
+static void exword_codec_pins_low(struct exword_audio *a)
+{
+	writel_relaxed(BIT(0), a->rgpio1 + PTD_OFF + GPIO_PCOR);
+	writel_relaxed(BIT(8), a->rgpio0 + GPIO_PCOR);
+	dsb();
 }
 
 static int exword_codec_power_on_locked(struct exword_audio *a, unsigned int rate,
@@ -1006,7 +1015,11 @@ static int exword_cap_prepare(struct snd_pcm_substream *substream)
 	int ret = 0;
 
 	mutex_lock(&a->hw_lock);
-	exword_m4_wakelock(a, true);
+	ret = exword_m4_wakelock(a, true);
+	if (ret) {
+		mutex_unlock(&a->hw_lock);
+		return ret;
+	}
 	exword_sai0_rx_edma_stop(a);
 
 	a->dma_addr = runtime->dma_addr;
@@ -1028,6 +1041,8 @@ static int exword_cap_prepare(struct snd_pcm_substream *substream)
 		if (!ret)
 			dev_info(a->dev, "Mic capture ready: %u Hz mono, gain step %d\n",
 				 runtime->rate, a->mic_gain);
+		else
+			exword_codec_pins_low(a);
 	}
 	mutex_unlock(&a->hw_lock);
 	return ret;
@@ -1107,7 +1122,11 @@ static int exword_pcm_prepare(struct snd_pcm_substream *substream)
 	int ret = 0;
 
 	mutex_lock(&a->hw_lock);
-	exword_m4_wakelock(a, true);
+	ret = exword_m4_wakelock(a, true);
+	if (ret) {
+		mutex_unlock(&a->hw_lock);
+		return ret;
+	}
 	exword_sai0_edma_stop(a);
 
 	a->dma_addr = runtime->dma_addr;
@@ -1135,6 +1154,8 @@ static int exword_pcm_prepare(struct snd_pcm_substream *substream)
 		exword_codec_power_off_locked(a);
 		ret = exword_codec_power_on_locked(a, runtime->rate,
 						   runtime->channels, want_hp);
+		if (ret)
+			exword_codec_pins_low(a);
 	}
 	mutex_unlock(&a->hw_lock);
 	return ret;
