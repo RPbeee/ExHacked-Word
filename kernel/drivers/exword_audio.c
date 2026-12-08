@@ -1170,6 +1170,45 @@ static int exword_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	}
 }
 
+/*
+ * .sync_stop: called from process context after TRIGGER_STOP (before
+ * prepare/hw_free/close).  trigger() runs in atomic context and can only
+ * hrtimer_try_to_cancel(), so make sure the period timer callback has fully
+ * finished and the SAI/eDMA hardware has actually quiesced (TE/RE cleared,
+ * TCD ACTIVE cleared) before ALSA reuses or frees the buffer.
+ */
+static int exword_pcm_sync_stop(struct snd_pcm_substream *substream)
+{
+	struct exword_audio *a = snd_pcm_substream_chip(substream);
+	bool cap = substream->stream == SNDRV_PCM_STREAM_CAPTURE;
+	void __iomem *tcd = a->edma0 + (cap ? EDMA_TCD1 : EDMA_TCD0);
+	u32 csr_off = cap ? SAI_RCSR : SAI_TCSR;
+	int i;
+
+	hrtimer_cancel(&a->period_timer);
+
+	mutex_lock(&a->hw_lock);
+	if (!(readl_relaxed(a->pcc0 + PCC0_SAI0_OFF) & BIT(30)) ||
+	    !(readl_relaxed(a->pcc0 + PCC0_DMA0_OFF) & BIT(30)))
+		goto out;
+
+	for (i = 0; i < 100; i++) {
+		bool te = readl_relaxed(a->sai0 + csr_off) & BIT(31);
+		bool active = readw_relaxed(tcd + TCD_CSR) & BIT(6);
+
+		if (!te && !active)
+			goto out;
+		usleep_range(100, 200);
+	}
+	dev_warn_ratelimited(a->dev, "%s stop timeout (SAI CSR=0x%08x TCD CSR=0x%04x)\n",
+			     cap ? "capture" : "playback",
+			     readl_relaxed(a->sai0 + csr_off),
+			     readw_relaxed(tcd + TCD_CSR));
+out:
+	mutex_unlock(&a->hw_lock);
+	return 0;
+}
+
 static snd_pcm_uframes_t exword_pcm_pointer(struct snd_pcm_substream *substream)
 {
 	struct exword_audio *a = snd_pcm_substream_chip(substream);
@@ -1183,6 +1222,7 @@ static const struct snd_pcm_ops exword_pcm_ops = {
 	.close   = exword_pcm_close,
 	.prepare = exword_pcm_prepare,
 	.trigger = exword_pcm_trigger,
+	.sync_stop = exword_pcm_sync_stop,
 	.pointer = exword_pcm_pointer,
 };
 
@@ -1191,6 +1231,7 @@ static const struct snd_pcm_ops exword_cap_ops = {
 	.close   = exword_pcm_close,
 	.prepare = exword_cap_prepare,
 	.trigger = exword_cap_trigger,
+	.sync_stop = exword_pcm_sync_stop,
 	.pointer = exword_pcm_pointer,
 };
 
