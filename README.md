@@ -245,7 +245,7 @@ reboot-test
 1. Alpine Linux 上で必要パッケージを導入：
    ```sh
    apk add xorg-server xinit xf86-input-evdev mesa-dri-gallium mesa-demos \
-           i3wm dmenu xterm xsetroot font-dejavu font-misc-misc alsa-utils
+           i3wm dmenu xterm xsetroot xset xrdb font-dejavu font-misc-misc alsa-utils
    ```
 2. [config/x11/](config/x11/) の設定ファイルを配置：
    - `10-exword.conf` → `/etc/X11/xorg.conf.d/10-exword.conf`
@@ -296,5 +296,7 @@ reboot-test
 |---|---|
 | `kernel/drivers/*.c`・`kernel/dts/`（Linux カーネルに組み込まれるドライバと Device Tree） | **GPL-2.0**（各ファイル先頭の `SPDX-License-Identifier` に従う） |
 | 上記以外（`bootloader/`・`tools/`・`config/`・`distro/` のスクリプトや設定・ドキュメント） | **MIT**（[LICENSE](LICENSE)） |
+
+`kernel/` 配下の各ファイルが宣言している識別子は `GPL-2.0`・`GPL-2.0-only`・`GPL-2.0+` のいずれかです（実際の宣言は各ファイル先頭の `SPDX-License-Identifier` が正）。GPL-2.0 の全文は [LICENSES/GPL-2.0](LICENSES/GPL-2.0)（SPDX `GPL-2.0-only` の標準テキスト）に収録しています。
 
 配布するカーネル（`ZIMAGE`）は、Linux 6.12 の公式ソースに [kernel/make_kernel.sh](kernel/make_kernel.sh) がドライバを追加・修正してビルドしたものです。対応するソースはすべてこのリポジトリと kernel.org の Linux 6.12 tarball で揃います。[distro/](distro/README.md) で作るイメージやパッケージには、ビルドした時点のコミット（`/etc/os-release` の `BUILD_ID`）が記録されます。

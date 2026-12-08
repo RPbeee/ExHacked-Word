@@ -1,10 +1,12 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0
 #include <linux/clk.h>
 #include <linux/cpufreq.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
@@ -293,8 +295,20 @@ static int exword_stock_set_voltage(struct exword_cpufreq *data, bool hsrun)
 			hsrun ? "HSRUN" : "RUN", vsel, vsel2);
 		return -EIO;
 	}
-	if (!hsrun)
+	if (!hsrun) {
 		data->stock_raise_requested = false;
+		return 0;
+	}
+	/*
+	 * The M4 RPC only programs the PMIC VSEL registers; the readback above
+	 * confirms the register value, not that the rail has reached it. Unlike
+	 * the regulator framework path (which applies ramp/settling delay),
+	 * nothing waits here, so the clock could be raised before the voltage.
+	 * The PMIC datasheet slew rate is not verified; ~125 mV step needs
+	 * tens of us at typical DVS slew rates, so wait a conservative 0.5-1 ms.
+	 * Callers run in process context (cpufreq ->target, clk/mutex users).
+	 */
+	usleep_range(500, 1000);
 	return 0;
 }
 
@@ -322,8 +336,11 @@ static void exword_restore_run_voltage(struct exword_cpufreq *data)
 		if (!data->stock_raise_requested)
 			return;
 		ret = exword_stock_set_voltage(data, false);
-	} else {
+	} else if (data->vdd) {
 		ret = regulator_set_voltage(data->vdd, data->run_uv, data->run_uv);
+	} else {
+		/* No HSRUN voltage control (default build): nothing to restore. */
+		return;
 	}
 	if (ret)
 		dev_err(data->dev, "failed to restore A7 RUN voltage: %d\n", ret);
@@ -765,3 +782,5 @@ static struct platform_driver exword_cpufreq_platform_driver = {
 	},
 };
 builtin_platform_driver(exword_cpufreq_platform_driver);
+
+MODULE_LICENSE("GPL");

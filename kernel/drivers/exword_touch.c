@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0+
+// SPDX-License-Identifier: GPL-2.0
 /*
  * CASIO EX-word DY890 Resistive Touchscreen Driver (ROHM BU21029MUV on LPI2C1)
  *
@@ -508,6 +508,9 @@ static ssize_t calibration_store(struct device *dev,
 		return -EINVAL;
 	if (xscale < 256 || xscale > 4096 || yscale < 256 || yscale > 8192)
 		return -EINVAL;
+	/* Same offset bounds as factory cal; keeps (raw - min) * 256 in s32 */
+	if (xmin < -500 || xmin > 1000 || ymin < -500 || ymin > 1000)
+		return -EINVAL;
 
 	mutex_lock(&ts->lock);
 	ts->cal_xmin = xmin;
@@ -583,6 +586,8 @@ static void exword_touch_load_factory_cal(struct exword_touch *ts)
 				 "using default calibration (M4 TCML values out of range: %d,%d,%d,%d)\n",
 				 xmin, ymin, xscale, yscale);
 		}
+	} else {
+		dev_warn(ts->dev, "cannot map M4 TCML, using default calibration\n");
 	}
 
 	exword_touch_update_limits(ts);

@@ -117,8 +117,8 @@ static const u16 base_keymap[NUM_ROWS][NUM_COLS] = {
 	{ 0, 0, 0, 0, 0, 0, 0, 0 },
 	/* row 1: Top 6 dictionary keys -> F1..F6 */
 	{ 0, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, 0, KEY_F6 },
-	/* row 2: Home key -> Tab */
-	{ 0, KEY_TAB, 0, 0, 0, 0, 0, 0 },
+	/* row 2: Home key -> Alt (Fn+Home = Super; Tab remains on (4,5)) */
+	{ 0, KEY_LEFTALT, 0, 0, 0, 0, 0, 0 },
 	/* row 3: q, w, a, Shift(0xa0), z, 0xd2(Ctrl), 0x9b(Fn) */
 	{ 0, KEY_Q, KEY_W, KEY_A, KEY_LEFTSHIFT, KEY_Z, KEY_LEFTCTRL, KEY_EXWORD_FN },
 	/* row 4: e, s, d, x, 0x9c(Tab), --, 0xdc(-) */
@@ -161,6 +161,17 @@ static u16 fn_translate(u16 base)
 	case KEY_Z: return KEY_GRAVE;      /* ` / ~ */
 	case KEY_X: return KEY_SLASH;      /* / / ? */
 	case KEY_BACKSPACE: return KEY_DELETE;
+
+	/* Fn + dictionary keys / Home / Space / Esc: keys with no physical key */
+	case KEY_F1: return KEY_F7;
+	case KEY_F2: return KEY_F8;
+	case KEY_F3: return KEY_F9;
+	case KEY_F4: return KEY_F10;
+	case KEY_F5: return KEY_F11;
+	case KEY_F6: return KEY_F12;
+	case KEY_LEFTALT: return KEY_LEFTMETA; /* Fn+Home = Super */
+	case KEY_SPACE: return KEY_INSERT;
+	case KEY_ESC:   return KEY_SYSRQ;
 	case KEY_UP:    return KEY_PAGEUP;
 	case KEY_DOWN:  return KEY_PAGEDOWN;
 	case KEY_LEFT:  return KEY_HOME;
@@ -193,7 +204,8 @@ static void kbd_silence_m4_irqs(struct exword_kbd *kbd)
 	writel_relaxed(0x00006008u, kbd->pctla + 0x88u); /* PCTLA_GICLR: PTA3,13,14 IRQC=0 */
 	writel_relaxed(0x00000000u, kbd->pctlb + 0x18u); /* PCTLB_PCR6:  PTB6 Power IRQC=0 */
 	writel_relaxed(0x00000000u, kbd->pctlb + 0x1Cu); /* PCTLB_PCR7:  PTB7 Lid Hall IRQC=0 */
-	writel_relaxed(readl_relaxed(kbd->pctla + 0xA0u), kbd->pctla + 0xA0u);
+	/* W1C only the keyboard pins; do not clear other PTA pins' ISFR flags */
+	writel_relaxed(0x808C6008u, kbd->pctla + 0xA0u);
 	writel_relaxed(0x000000C0u, kbd->pctlb + 0xA0u); /* clear PTB6 & PTB7 ISFR */
 	dsb();
 }
@@ -279,6 +291,16 @@ static void exword_kbd_poll(struct work_struct *work)
 	struct exword_kbd *kbd = container_of(work, struct exword_kbd, poll_work.work);
 	unsigned int r, c;
 
+	/*
+	 * M4 re-arms PTB6/PTB7 from some of its own paths (e.g. 0x1ffd7e00 ->
+	 * 0x1ffd7750). Silence them again before an edge can reach M4.
+	 */
+	if ((readl_relaxed(kbd->pctlb + 0x18u) | readl_relaxed(kbd->pctlb + 0x1Cu)) &
+	    PCR_IRQC_MASK) {
+		kbd_silence_m4_irqs(kbd);
+		dev_warn_ratelimited(kbd->dev, "M4 re-armed PTB6/PTB7 IRQ, silenced again\n");
+	}
+
 	for (r = 0; r < NUM_ROWS; r++) {
 		u8 cur = kbd_read_row_cols(kbd, r);
 		u8 confirmed = (cur & kbd->raw_prev[r]) |
@@ -293,16 +315,6 @@ static void exword_kbd_poll(struct work_struct *work)
 					kbd_handle_edge(kbd, r, c, !!(confirmed & (1u << c)));
 			}
 		}
-	}
-
-	/*
-	 * M4 re-arms PTB6/PTB7 from some of its own paths (e.g. 0x1ffd7e00 ->
-	 * 0x1ffd7750). Silence them again before an edge can reach M4.
-	 */
-	if ((readl_relaxed(kbd->pctlb + 0x18u) | readl_relaxed(kbd->pctlb + 0x1Cu)) &
-	    PCR_IRQC_MASK) {
-		kbd_silence_m4_irqs(kbd);
-		dev_warn_ratelimited(kbd->dev, "M4 re-armed PTB6/PTB7 IRQ, silenced again\n");
 	}
 
 	/* Poll Hall lid sensor on PTB7 (1 = open, 0 = closed) with 2-sample debounce */
