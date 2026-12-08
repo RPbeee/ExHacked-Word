@@ -9,7 +9,7 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o size=16M tmpfs /dev/shm 2>/dev/null || true
 mount -t tmpfs -o size=8M tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o size=32M tmpfs /tmp 2>/dev/null || true
-mount -o remount,rw / 2>/dev/null || true
+mount -o remount,rw,noatime,nodiratime / 2>/dev/null || true
 mount -t vfat -o noatime /dev/mmcblk0p1 /boot 2>/dev/null || true
 
 # First boot of a flashed image: grow the root partition to the whole SD card

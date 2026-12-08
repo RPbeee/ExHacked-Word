@@ -186,7 +186,7 @@ done
 
 if [ -b /dev/mmcblk0p2 ]; then
     mkdir -p /mnt/root
-    if mount -t ext4 -o rw /dev/mmcblk0p2 /mnt/root 2>/dev/null; then
+    if mount -t ext4 -o rw,noatime,nodiratime /dev/mmcblk0p2 /mnt/root 2>/dev/null; then
         if [ -x /mnt/root/sbin/init ]; then
             echo "Switching root to /dev/mmcblk0p2 (Alpine Linux)..." > "$OUT_TTY" 2>&1
             # Keep kernel loglevel quiet on tty1 once userspace starts
