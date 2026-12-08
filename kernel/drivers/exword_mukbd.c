@@ -117,8 +117,8 @@ static const u16 base_keymap[NUM_ROWS][NUM_COLS] = {
 	{ 0, 0, 0, 0, 0, 0, 0, 0 },
 	/* row 1: Top 6 dictionary keys -> F1..F6 */
 	{ 0, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, 0, KEY_F6 },
-	/* row 2: Home key -> Tab */
-	{ 0, KEY_TAB, 0, 0, 0, 0, 0, 0 },
+	/* row 2: Home key -> Alt (Fn+Home = Super; Tab remains on (4,5)) */
+	{ 0, KEY_LEFTALT, 0, 0, 0, 0, 0, 0 },
 	/* row 3: q, w, a, Shift(0xa0), z, 0xd2(Ctrl), 0x9b(Fn) */
 	{ 0, KEY_Q, KEY_W, KEY_A, KEY_LEFTSHIFT, KEY_Z, KEY_LEFTCTRL, KEY_EXWORD_FN },
 	/* row 4: e, s, d, x, 0x9c(Tab), --, 0xdc(-) */
@@ -161,6 +161,17 @@ static u16 fn_translate(u16 base)
 	case KEY_Z: return KEY_GRAVE;      /* ` / ~ */
 	case KEY_X: return KEY_SLASH;      /* / / ? */
 	case KEY_BACKSPACE: return KEY_DELETE;
+
+	/* Fn + dictionary keys / Home / Space / Esc: keys with no physical key */
+	case KEY_F1: return KEY_F7;
+	case KEY_F2: return KEY_F8;
+	case KEY_F3: return KEY_F9;
+	case KEY_F4: return KEY_F10;
+	case KEY_F5: return KEY_F11;
+	case KEY_F6: return KEY_F12;
+	case KEY_LEFTALT: return KEY_LEFTMETA; /* Fn+Home = Super */
+	case KEY_SPACE: return KEY_INSERT;
+	case KEY_ESC:   return KEY_SYSRQ;
 	case KEY_UP:    return KEY_PAGEUP;
 	case KEY_DOWN:  return KEY_PAGEDOWN;
 	case KEY_LEFT:  return KEY_HOME;
