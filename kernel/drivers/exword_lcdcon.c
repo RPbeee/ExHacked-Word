@@ -11,6 +11,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 
@@ -280,3 +281,5 @@ static int __init exword_lcdcon_init(void)
 	return 0;
 }
 console_initcall(exword_lcdcon_init);
+
+MODULE_LICENSE("GPL");
