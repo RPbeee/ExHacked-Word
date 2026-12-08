@@ -92,6 +92,8 @@
 #define SAI_RCR5         0x9Cu
 #define SAI_RDR0         0xA0u
 #define SAI_RMR          0xE0u
+#define SAI_RCSR_FEF     BIT(18)	/* RX FIFO error flag (w1c) */
+#define SAI_RCR4_FCONT   BIT(28)	/* continue from same word after FIFO error */
 
 #define SAI0_TDR0_PA     (SAI0_PA + SAI_TDR0)
 #define SAI0_RDR0_PA     (SAI0_PA + SAI_RDR0)
@@ -781,7 +783,8 @@ static void exword_sai0_rx_edma_configure(struct exword_audio *a, unsigned int r
 	writel_relaxed(8u, sai + SAI_RCR1);                          /* watermark = 8 */
 	writel_relaxed(0x07000000u | (div & 0xFFu), sai + SAI_RCR2); /* async, MSEL=1, BCP, BCD */
 	writel_relaxed(0x00010000u, sai + SAI_RCR3);                 /* RCE0 */
-	writel_relaxed(0x00011F11u, sai + SAI_RCR4);                 /* LJ, 2x32b, FS master */
+	/* LJ, 2x32b, FS master; FCONT=1 so an RX overrun can be recovered by clearing FEF */
+	writel_relaxed(0x00011F11u | SAI_RCR4_FCONT, sai + SAI_RCR4);
 	writel_relaxed(0x1F1F0F00u, sai + SAI_RCR5);                 /* 16-bit, FBT=15 */
 	writel_relaxed(0x00000001u, sai + SAI_RMR);                  /* mono: mask word 0 */
 
@@ -882,6 +885,16 @@ static enum hrtimer_restart exword_period_timer_cb(struct hrtimer *t)
 		if (es & BIT(31)) {
 			dev_err_ratelimited(a->dev, "eDMA0 error! ES=0x%08x\n", es);
 			writeb_relaxed(0u, a->edma0 + EDMA_CERR);
+		}
+		/*
+		 * RX FIFO overrun: FEF stays set and (with FCONT=0) the receiver
+		 * would never resume. Clear it (w1c) so capture continues from
+		 * the same word; RE/FRDE are preserved.
+		 */
+		if (a->capture &&
+		    (readl_relaxed(a->sai0 + SAI_RCSR) & SAI_RCSR_FEF)) {
+			writel_relaxed(0x80000001u | SAI_RCSR_FEF, a->sai0 + SAI_RCSR);
+			dev_dbg_ratelimited(a->dev, "SAI0 RX FIFO overrun, FEF cleared\n");
 		}
 		if (cur_period != a->last_period) {
 			a->last_period = cur_period;
