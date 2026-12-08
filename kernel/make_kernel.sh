@@ -186,7 +186,7 @@ done
 
 if [ -b /dev/mmcblk0p2 ]; then
     mkdir -p /mnt/root
-    if mount -t ext4 -o rw /dev/mmcblk0p2 /mnt/root 2>/dev/null; then
+    if mount -t ext4 -o rw,noatime,nodiratime /dev/mmcblk0p2 /mnt/root 2>/dev/null; then
         if [ -x /mnt/root/sbin/init ]; then
             echo "Switching root to /dev/mmcblk0p2 (Alpine Linux)..." > "$OUT_TTY" 2>&1
             # Keep kernel loglevel quiet on tty1 once userspace starts
@@ -279,6 +279,7 @@ config DRM_EXWORD
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER
 	select DRM_FBDEV_EMULATION
+	select BACKLIGHT_CLASS_DEVICE
 	help
 	  DRM/KMS display driver for CASIO EX-word DY890 864x480 FlexBus LCD
 	  with PRIME/kmsro integration for Vivante etnaviv GPU.
@@ -339,7 +340,7 @@ if ! grep -q '^config EXWORD_CPUFREQ$' "$SRC/drivers/cpufreq/Kconfig.arm"; then
 
 config EXWORD_CPUFREQ
 	bool "CASIO EX-word DY890 CPU frequency scaling"
-	depends on SOC_IMX7ULP && COMMON_CLK
+	depends on SOC_IMX7ULP && COMMON_CLK && CPU_FREQ && EXWORD_POWER
 	help
 	  Select stock A7 clock rates while keeping the boot power mode and
 	  voltage.
@@ -355,7 +356,7 @@ if ! grep -q '^config EXWORD_POWER$' "$SRC/drivers/power/supply/Kconfig"; then
 
 config EXWORD_POWER
 	bool "CASIO EX-word DY890 Battery (LPADC1) and USB VBUS Power Supply"
-	depends on POWER_SUPPLY
+	depends on SOC_IMX7ULP && POWER_SUPPLY && RTC_CLASS
 	help
 	  Battery voltage/capacity (LPADC1 CH13) and USB VBUS (PTB19) driver
 	  for CASIO EX-word DY890.

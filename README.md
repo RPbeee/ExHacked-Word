@@ -245,7 +245,7 @@ reboot-test
 1. Alpine Linux 上で必要パッケージを導入：
    ```sh
    apk add xorg-server xinit xf86-input-evdev mesa-dri-gallium mesa-demos \
-           i3wm dmenu xterm xsetroot font-dejavu font-misc-misc alsa-utils
+           i3wm dmenu xterm xsetroot xset xrdb font-dejavu font-misc-misc alsa-utils
    ```
 2. [config/x11/](config/x11/) の設定ファイルを配置：
    - `10-exword.conf` → `/etc/X11/xorg.conf.d/10-exword.conf`
