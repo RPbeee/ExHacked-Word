@@ -153,6 +153,7 @@ enum exword_wake_reason {
 	WAKE_POWER_KEY,
 	WAKE_LID_OPEN,
 	WAKE_NO_TIMER,
+	WAKE_IRQ,
 };
 
 /* Calibration & thresholds (verified against stock 0x60163504 & 0x6005d788) */
@@ -910,7 +911,7 @@ static int exword_suspend_enter(suspend_state_t state)
 {
 	struct exword_power *ep = exword_power_instance;
 	unsigned int pwr_cnt = 0, lid_cnt = 0;
-	bool pwr_released, lid_was_closed, bl_was_on;
+	bool pwr_released, lid_was_closed, bl_was_on, tpm_fired;
 	u32 pdir;
 
 	if (!ep)
@@ -937,8 +938,20 @@ static int exword_suspend_enter(suspend_state_t state)
 	while (ep->wake_reason == WAKE_NONE) {
 		exword_tpm_arm(ep, SUSPEND_POLL_MS * ep->tpm_ticks_per_ms);
 		exword_stop_wfi(ep);
+		/*
+		 * CH0F still clear: WFI returned because of some other pending
+		 * GIC line (a non-wake IRQ that was lazily disabled, or a wake
+		 * source). It stays pending with IRQs off, so looping would
+		 * spin WFI at 100% CPU. Leave suspend; the core re-enables IRQs
+		 * and the line is handled/masked normally.
+		 */
+		tpm_fired = !!(readl_relaxed(ep->tpm + TPM_STATUS) & TPM_STATUS_CH0F);
 		exword_tpm_disarm(ep);
 		ep->suspend_polls++;
+		if (!tpm_fired) {
+			ep->wake_reason = WAKE_IRQ;
+			break;
+		}
 
 		pdir = readl_relaxed(ep->rgpio0 + PTB_PDIR_OFF);
 
@@ -973,12 +986,13 @@ static void exword_suspend_wake(void)
 		[WAKE_POWER_KEY] = "power key",
 		[WAKE_LID_OPEN] = "lid opened",
 		[WAKE_NO_TIMER] = "interrupt (no TPM wakeup timer)",
+		[WAKE_IRQ] = "pending non-TPM interrupt",
 	};
 
 	if (ep)
-		dev_info(ep->dev, "resumed from STOP: wake=%s after %u polls (~%u ms)\n",
+		dev_info(ep->dev, "resumed from STOP: wake=%s after %u polls (~%llu ms)\n",
 			 names[ep->wake_reason], ep->suspend_polls,
-			 ep->suspend_polls * SUSPEND_POLL_MS);
+			 (u64)ep->suspend_polls * SUSPEND_POLL_MS);
 }
 
 static const struct platform_suspend_ops exword_suspend_ops = {
