@@ -193,7 +193,8 @@ static void kbd_silence_m4_irqs(struct exword_kbd *kbd)
 	writel_relaxed(0x00006008u, kbd->pctla + 0x88u); /* PCTLA_GICLR: PTA3,13,14 IRQC=0 */
 	writel_relaxed(0x00000000u, kbd->pctlb + 0x18u); /* PCTLB_PCR6:  PTB6 Power IRQC=0 */
 	writel_relaxed(0x00000000u, kbd->pctlb + 0x1Cu); /* PCTLB_PCR7:  PTB7 Lid Hall IRQC=0 */
-	writel_relaxed(readl_relaxed(kbd->pctla + 0xA0u), kbd->pctla + 0xA0u);
+	/* W1C only the keyboard pins; do not clear other PTA pins' ISFR flags */
+	writel_relaxed(0x808C6008u, kbd->pctla + 0xA0u);
 	writel_relaxed(0x000000C0u, kbd->pctlb + 0xA0u); /* clear PTB6 & PTB7 ISFR */
 	dsb();
 }
@@ -279,6 +280,16 @@ static void exword_kbd_poll(struct work_struct *work)
 	struct exword_kbd *kbd = container_of(work, struct exword_kbd, poll_work.work);
 	unsigned int r, c;
 
+	/*
+	 * M4 re-arms PTB6/PTB7 from some of its own paths (e.g. 0x1ffd7e00 ->
+	 * 0x1ffd7750). Silence them again before an edge can reach M4.
+	 */
+	if ((readl_relaxed(kbd->pctlb + 0x18u) | readl_relaxed(kbd->pctlb + 0x1Cu)) &
+	    PCR_IRQC_MASK) {
+		kbd_silence_m4_irqs(kbd);
+		dev_warn_ratelimited(kbd->dev, "M4 re-armed PTB6/PTB7 IRQ, silenced again\n");
+	}
+
 	for (r = 0; r < NUM_ROWS; r++) {
 		u8 cur = kbd_read_row_cols(kbd, r);
 		u8 confirmed = (cur & kbd->raw_prev[r]) |
@@ -293,16 +304,6 @@ static void exword_kbd_poll(struct work_struct *work)
 					kbd_handle_edge(kbd, r, c, !!(confirmed & (1u << c)));
 			}
 		}
-	}
-
-	/*
-	 * M4 re-arms PTB6/PTB7 from some of its own paths (e.g. 0x1ffd7e00 ->
-	 * 0x1ffd7750). Silence them again before an edge can reach M4.
-	 */
-	if ((readl_relaxed(kbd->pctlb + 0x18u) | readl_relaxed(kbd->pctlb + 0x1Cu)) &
-	    PCR_IRQC_MASK) {
-		kbd_silence_m4_irqs(kbd);
-		dev_warn_ratelimited(kbd->dev, "M4 re-armed PTB6/PTB7 IRQ, silenced again\n");
 	}
 
 	/* Poll Hall lid sensor on PTB7 (1 = open, 0 = closed) with 2-sample debounce */
