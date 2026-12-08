@@ -1454,6 +1454,8 @@ static void exword_audio_remove(struct platform_device *pdev)
 	struct snd_card *card = platform_get_drvdata(pdev);
 	struct exword_audio *a = card->private_data;
 
+	/* Block new userspace access and wake waiters before tearing down. */
+	snd_card_disconnect(card);
 	cancel_delayed_work_sync(&a->jack_work);
 	hrtimer_cancel(&a->period_timer);
 	mutex_lock(&a->hw_lock);
@@ -1466,7 +1468,8 @@ static void exword_audio_remove(struct platform_device *pdev)
 }
 
 /*
- * The PCM core suspends running streams first (TRIGGER_SUSPEND); here the codec,
+ * Running streams are suspended explicitly with snd_pcm_suspend_all()
+ * (TRIGGER_SUSPEND); here the codec,
  * amp rail and the M4 SEMA42 wakelock are released so M4 can drop to VLPS.
  * Streams resume via snd_pcm_prepare(), which powers the codec up again.
  */
@@ -1474,11 +1477,17 @@ static int exword_audio_suspend(struct device *dev)
 {
 	struct snd_card *card = dev_get_drvdata(dev);
 	struct exword_audio *a = card->private_data;
+	unsigned long flags;
+
+	snd_power_change_state(card, SNDRV_CTL_POWER_D3hot);
+	snd_pcm_suspend_all(a->pcm);
 
 	cancel_delayed_work_sync(&a->jack_work);
 	hrtimer_cancel(&a->period_timer);
 	mutex_lock(&a->hw_lock);
+	spin_lock_irqsave(&a->lock, flags);
 	a->running = false;
+	spin_unlock_irqrestore(&a->lock, flags);
 	exword_sai0_edma_stop(a);
 	exword_sai0_rx_edma_stop(a);
 	exword_codec_power_off_locked(a);
@@ -1492,6 +1501,7 @@ static int exword_audio_resume(struct device *dev)
 	struct snd_card *card = dev_get_drvdata(dev);
 	struct exword_audio *a = card->private_data;
 
+	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
 	schedule_delayed_work(&a->jack_work, msecs_to_jiffies(500));
 	return 0;
 }
