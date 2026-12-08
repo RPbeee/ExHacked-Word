@@ -938,7 +938,8 @@ static void winc_handle_wifi_rx(struct exword_winc *w, u8 op, u32 payload_addr, 
 			u16 pkt_sz = le16_to_cpu(rsvd[0]);
 			u16 pkt_off = le16_to_cpu(rsvd[1]);
 
-			if (pkt_sz > 0 && pkt_sz <= sizeof(w->rx_buf)) {
+			if (pkt_sz >= ETH_HLEN && pkt_sz <= sizeof(w->rx_buf) &&
+			    (u32)pkt_off + pkt_sz <= payload_len) {
 				if (!winc_read_block(w, payload_addr + pkt_off,
 						     w->rx_buf, pkt_sz)) {
 					struct sk_buff *skb;
@@ -995,6 +996,11 @@ static bool winc_poll_rx(struct exword_winc *w)
 		}
 
 		if (winc_read_block(w, rx_addr, (u8 *)&hdr, sizeof(hdr))) {
+			winc_hif_rx_done(w);
+			continue;
+		}
+
+		if (le16_to_cpu(hdr.length) < M2M_HIF_HDR_OFFSET) {
 			winc_hif_rx_done(w);
 			continue;
 		}
