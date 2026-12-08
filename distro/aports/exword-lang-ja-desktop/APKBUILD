@@ -1,0 +1,25 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+#
+# Japanese desktop: Japanese UI language in X, IPAex Gothic for xterm/GTK,
+# and Japanese input with fcitx5 + Anthy over XIM (no D-Bus session needed).
+# Toggle input with Ctrl+Space (the fcitx5 default trigger key).
+. "$startdir/../../distro.conf"
+
+pkgname=exword-lang-ja-desktop
+pkgver=$DISTRO_VERSION${BUILD_DATE:+_git$BUILD_DATE}
+pkgrel=${BUILD_REL:-0}
+pkgdesc="$DISTRO_NAME Japanese desktop: fcitx5 + Anthy input, Japanese fonts"
+url="$DISTRO_HOME_URL"
+arch="noarch"
+license="MIT"
+depends="exword-lang-ja exword-desktop fcitx5 fcitx5-anthy font-ipaex font-jis-misc"
+options="!check"
+source="50-lang-ja.sh Xresources fcitx5-profile"
+
+package() {
+	install -Dm644 "$srcdir"/50-lang-ja.sh "$pkgdir"/etc/exword/xinitrc.d/50-lang-ja.sh
+	install -Dm644 "$srcdir"/Xresources "$pkgdir"/usr/share/$pkgname/Xresources
+	# System-wide default input method list (users can override in ~/.config/fcitx5)
+	install -Dm644 "$srcdir"/fcitx5-profile "$pkgdir"/etc/xdg/fcitx5/profile
+}

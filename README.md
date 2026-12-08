@@ -84,6 +84,7 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 │       ├── exword_cpufreq.c       # Cortex-A7 動的周波数スケーリング (起動時自動設定対応)
 │       ├── exword_power.c         # LPADC1 バッテリー監視 + USB VBUS 電源ドライバ
 │       └── exword_audio.c         # SAI0 + eDMA0 + LPI2C3 Codec 0x1A ALSA ドライバ
+├── distro/                        # Alpine ベース配布物: APKBUILD 群・署名付き apk リポジトリ・SD イメージ作成 (distro/README.md)
 ├── config/
 │   └── x11/                       # Xorg (modesetting+Glamor) / i3wm / mpv.conf / exword-status / glycin_fix.c 一式
 ├── tools/
@@ -103,6 +104,8 @@ i.MX 7ULP は **Cortex-A7** と **Cortex-M4** のヘテロ構成です。本プ�
 ---
 
 ## クイックスタート
+
+> **SD イメージで始める場合**: [distro/](distro/README.md) のスクリプトで、ローダ・カーネル・Alpine ユーザーランドを含む書き込むだけの SD イメージ（`.img.xz`）と署名付き apk リポジトリを作れます（`sh distro/scripts/build.sh`）。以下は各部品を手動でビルドする手順です。
 
 ### 1. ブートローダ (`UPDADN_Z.BIN`) のビルド
 
@@ -284,3 +287,14 @@ reboot-test
 - 本リポジトリは所有する実機での教育・研究・ハードウェア互換性検証を目的としています。
 - カシオ計算機株式会社の純正ファームウェア・辞書コンテンツ・暗号鍵は一切含まれていません。
 - 実行はすべて自己責任で行ってください。
+
+## ライセンス / License
+
+このリポジトリは部分ごとにライセンスが異なります。
+
+| 対象 | ライセンス |
+|---|---|
+| `kernel/drivers/*.c`・`kernel/dts/`（Linux カーネルに組み込まれるドライバと Device Tree） | **GPL-2.0**（各ファイル先頭の `SPDX-License-Identifier` に従う） |
+| 上記以外（`bootloader/`・`tools/`・`config/`・`distro/` のスクリプトや設定・ドキュメント） | **MIT**（[LICENSE](LICENSE)） |
+
+配布するカーネル（`ZIMAGE`）は、Linux 6.12 の公式ソースに [kernel/make_kernel.sh](kernel/make_kernel.sh) がドライバを追加・修正してビルドしたものです。対応するソースはすべてこのリポジトリと kernel.org の Linux 6.12 tarball で揃います。[distro/](distro/README.md) で作るイメージやパッケージには、ビルドした時点のコミット（`/etc/os-release` の `BUILD_ID`）が記録されます。

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Adjust EX-word LCD backlight (0..255, +/-, sleep/wake)
+BL=/sys/class/backlight/exword-backlight
+[ -d "$BL" ] || { echo "backlight not available"; exit 1; }
+cur=$(cat "$BL/brightness")
+case "${1:-}" in
+    "")
+        echo "brightness=$cur/$(cat "$BL/max_brightness") bl_power=$(cat "$BL/bl_power")"
+        ;;
+    +|up)
+        n=$((cur + 25)); [ "$n" -gt 255 ] && n=255
+        echo "$n" > "$BL/brightness"
+        ;;
+    -|down)
+        n=$((cur - 25)); [ "$n" -lt 1 ] && n=1
+        echo "$n" > "$BL/brightness"
+        ;;
+    sleep|off)
+        echo 4 > "$BL/bl_power"
+        ;;
+    wake|on)
+        echo 0 > "$BL/bl_power"
+        ;;
+    *)
+        echo "$1" > "$BL/brightness"
+        ;;
+esac

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Give root the desktop dotfiles unless it already has its own
+cd /etc/skel || exit 0
+for f in .xserverrc .xinitrc .Xresources .config/i3/config .config/mpv/mpv.conf; do
+	if [ ! -e /root/$f ]; then
+		mkdir -p "$(dirname /root/$f)"
+		cp -p $f /root/$f
+	fi
+done
+echo "exword-desktop: start the desktop with: startx -- vt1"
+exit 0

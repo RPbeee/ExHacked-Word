@@ -1,0 +1,66 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+. "$startdir/../../distro.conf"
+
+pkgname=exword-base
+pkgver=$DISTRO_VERSION${BUILD_DATE:+_git$BUILD_DATE}
+pkgrel=${BUILD_REL:-0}
+pkgdesc="$DISTRO_NAME base system for the CASIO EX-word DY890 (init, Wi-Fi, power tools)"
+url="$DISTRO_HOME_URL"
+arch="noarch"
+license="MIT"
+depends="busybox alpine-baselayout sfdisk partx e2fsprogs-extra"
+install="$pkgname.post-install $pkgname.pre-deinstall"
+options="!check"
+source="
+	rcS
+	inittab
+	fstab
+	hosts
+	hostname
+	resolv.conf
+	udhcpc.script
+	asound.conf
+	exword.sh
+	wifi
+	brightness
+	cpu-mode
+	reboot-test
+	exword-update-boot
+	exword-firstboot
+	exword-firstboot.sh
+	"
+
+build() {
+	# /etc/os-release takes precedence over Alpine's /usr/lib/os-release
+	cat > "$srcdir"/os-release <<-EOT
+	NAME="$DISTRO_NAME"
+	ID=$DISTRO_ID
+	ID_LIKE=alpine
+	VERSION_ID=$DISTRO_VERSION
+	VERSION="$DISTRO_VERSION${BUILD_DATE:+ (build $BUILD_DATE.$BUILD_TIME, $BUILD_REV)}"
+	PRETTY_NAME="$DISTRO_NAME $DISTRO_VERSION"
+	BUILD_ID="${BUILD_DATE:+$BUILD_DATE.$BUILD_TIME-$BUILD_REV-}alpine-${ALPINE_BRANCH#v}"
+	HOME_URL="$DISTRO_HOME_URL"
+	BUG_REPORT_URL="$DISTRO_BUG_URL"
+	EOT
+}
+
+package() {
+	local d="$pkgdir"/usr/share/$pkgname
+
+	# Files owned by alpine-baselayout: shipped here, put in place by post-install
+	install -Dm644 -t "$d" \
+		"$srcdir"/inittab "$srcdir"/fstab "$srcdir"/hosts \
+		"$srcdir"/hostname "$srcdir"/resolv.conf "$srcdir"/os-release
+
+	install -Dm755 "$srcdir"/rcS "$pkgdir"/etc/init.d/rcS
+	install -Dm755 "$srcdir"/udhcpc.script "$pkgdir"/etc/udhcpc/udhcpc.script
+	install -Dm644 "$srcdir"/asound.conf "$pkgdir"/etc/asound.conf
+	install -Dm644 "$srcdir"/exword.sh "$pkgdir"/etc/profile.d/exword.sh
+	install -Dm644 "$srcdir"/exword-firstboot.sh "$pkgdir"/etc/profile.d/exword-firstboot.sh
+
+	install -Dm755 -t "$pkgdir"/usr/bin \
+		"$srcdir"/wifi "$srcdir"/brightness "$srcdir"/cpu-mode "$srcdir"/reboot-test
+	install -Dm755 -t "$pkgdir"/usr/sbin "$srcdir"/exword-update-boot "$srcdir"/exword-firstboot
+}

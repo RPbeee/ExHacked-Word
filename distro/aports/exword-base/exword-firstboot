@@ -1,0 +1,74 @@
+#!/bin/sh
+# exword-firstboot resize
+#
+# First boot of a flashed SD image: grow the root partition (the last one on
+# the card) to fill the SD card, then grow the ext4 file system online.
+# Triggered from /etc/init.d/rcS while /etc/exword/firstboot/resize-rootfs
+# exists (created by distro/scripts/mkimage.sh); the flag is removed once the
+# file system fills the partition. Safe to run again: nothing to do = no-op.
+#
+# If the kernel cannot be told about the new partition size while / is
+# mounted, the partition table is still updated and the file system is grown
+# on the next boot (the flag stays until then).
+set -u
+
+FLAG=/etc/exword/firstboot/resize-rootfs
+MIN_GAP_SECTORS=32768   # ignore less than 16 MiB of free space at the end
+
+log() { echo "exword-firstboot: $*"; }
+
+grow_rootfs() {
+	majmin="$(mountpoint -d /)" || { log "cannot find the root device"; return 1; }
+	sys="$(readlink -f "/sys/dev/block/$majmin")"
+	if [ ! -r "$sys/partition" ]; then
+		log "root ($majmin) is not a partition; not resizing"
+		rm -f "$FLAG"
+		return 0
+	fi
+
+	partnum="$(cat "$sys/partition")"
+	disksys="${sys%/*}"
+	disk="/dev/${disksys##*/}"
+	part="/dev/${sys##*/}"
+
+	# Only the last partition can grow into the free space behind it
+	for p in "$disksys"/*/partition; do
+		if [ "$(cat "$p")" -gt "$partnum" ]; then
+			log "$part is not the last partition on $disk; not resizing"
+			rm -f "$FLAG"
+			return 0
+		fi
+	done
+
+	disk_size="$(cat "$disksys/size")"
+	gap=$((disk_size - $(cat "$sys/start") - $(cat "$sys/size")))
+
+	if [ "$gap" -gt "$MIN_GAP_SECTORS" ]; then
+		log "growing $part by $((gap / 2048)) MiB to fill $disk"
+		echo ", +" | sfdisk --no-reread --quiet -N "$partnum" "$disk" || {
+			log "sfdisk failed; root left unchanged"
+			return 1
+		}
+		# Tell the running kernel about the new size (BLKPG, works while mounted)
+		partx -u --nr "$partnum" "$disk" 2>/dev/null || true
+		gap=$((disk_size - $(cat "$sys/start") - $(cat "$sys/size")))
+		if [ "$gap" -gt "$MIN_GAP_SECTORS" ]; then
+			log "kernel still sees the old size; the file system grows on the next boot"
+			return 0
+		fi
+	fi
+
+	log "growing the ext4 file system on $part"
+	if resize2fs "$part"; then
+		rm -f "$FLAG"
+		log "done: $(df -h / | awk 'NR == 2 { print $2 " total, " $4 " free" }')"
+	else
+		log "resize2fs failed; will retry on the next boot"
+		return 1
+	fi
+}
+
+case "${1:-}" in
+	resize) grow_rootfs ;;
+	*) echo "usage: exword-firstboot resize" >&2; exit 1 ;;
+esac

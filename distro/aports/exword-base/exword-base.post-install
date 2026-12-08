@@ -1,0 +1,25 @@
+#!/bin/sh
+# Replace Alpine's defaults with the EX-word ones, keeping the originals as *.alpine
+d=/usr/share/exword-base
+
+for f in inittab fstab hosts hostname; do
+	if [ -e /etc/$f ] && [ ! -e /etc/$f.alpine ]; then
+		cp -p /etc/$f /etc/$f.alpine
+	fi
+	cp $d/$f /etc/$f
+done
+
+[ -s /etc/resolv.conf ] || cp $d/resolv.conf /etc/resolv.conf
+
+# /etc/os-release wins over /usr/lib/os-release; a symlink keeps it current on upgrades
+ln -sfn ../usr/share/exword-base/os-release /etc/os-release
+
+# Root logins on the USB serial gadget and the LCD console
+for t in ttyGS0 tty1; do
+	grep -qx "$t" /etc/securetty 2>/dev/null || echo "$t" >> /etc/securetty
+done
+
+# Alpine community repository (Xorg, i3wm, mpv, ...)
+sed -i 's|^#\(.*/community\)$|\1|' /etc/apk/repositories 2>/dev/null || true
+
+exit 0

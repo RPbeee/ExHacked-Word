@@ -1,0 +1,25 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+#
+# UPDADN_Z.BIN: the plaintext loader that TEST MENU -> OS UPDATE runs from the
+# SD card root (bootloader/boot.c packed by bootloader/pack_updadn.py). It
+# contains only this project's code behind the public addin header, no Casio
+# firmware. build-packages.sh stages the binary built by `make -C bootloader
+# updadn`, so the shipped file is byte-identical to the one tested on hardware.
+. "$startdir/../../distro.conf"
+
+pkgname=exword-bootloader
+pkgver=$DISTRO_VERSION${BUILD_DATE:+_git$BUILD_DATE}
+pkgrel=${BUILD_REL:-0}
+pkgdesc="Linux loader for the CASIO EX-word DY890 (TEST MENU -> OS UPDATE)"
+url="$DISTRO_HOME_URL"
+arch="armv7"
+license="MIT"
+depends="exword-base"
+install="$pkgname.post-install $pkgname.post-upgrade"
+options="!check !strip !tracedeps"
+source="UPDADN_Z.BIN"
+
+package() {
+	install -Dm644 "$srcdir"/UPDADN_Z.BIN "$pkgdir"/usr/share/$pkgname/UPDADN_Z.BIN
+}

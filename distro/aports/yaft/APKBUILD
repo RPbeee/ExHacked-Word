@@ -1,0 +1,33 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+#
+# Framebuffer terminal with a built-in Japanese bitmap font (milkjf 16 px,
+# JIS X 0208). Not packaged by Alpine; used by exword-lang-ja-console to show
+# Japanese on the LCD console, where the kernel console has no CJK glyphs.
+pkgname=yaft
+pkgver=0.2.9
+pkgrel=0
+pkgdesc="Yet Another Framebuffer Terminal (UTF-8, built-in Japanese bitmap font)"
+url="https://github.com/uobikiemukot/yaft"
+arch="all"
+license="MIT"
+makedepends="linux-headers ncurses"
+subpackages="$pkgname-doc"
+options="!check"
+source="$pkgname-$pkgver.tar.gz::https://github.com/uobikiemukot/yaft/archive/refs/tags/v$pkgver.tar.gz"
+
+build() {
+	make yaft CFLAGS="$CFLAGS -std=c99 -Wall" LDFLAGS="$LDFLAGS"
+}
+
+package() {
+	install -Dm755 yaft "$pkgdir"/usr/bin/yaft
+	mkdir -p "$pkgdir"/usr/share/terminfo
+	tic -o "$pkgdir"/usr/share/terminfo info/yaft.src
+	install -Dm644 man/yaft.1 "$pkgdir"/usr/share/man/man1/yaft.1
+	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
+}
+
+sha512sums="
+40e3bee74bec770b4bfe97a8100c866d1e4138e25a91fd5c2bcdb7041951cef715b17655ed075611def7fee7d4fe8d5189575b0efbef75f5ce4e90b34e28891a  yaft-0.2.9.tar.gz
+"

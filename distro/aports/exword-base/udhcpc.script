@@ -1,0 +1,30 @@
+#!/bin/sh
+case "$1" in
+    deconfig)
+        ip addr flush dev "$interface" 2>/dev/null || true
+        ip link set "$interface" up
+        ;;
+    bound|renew)
+        ip addr flush dev "$interface" 2>/dev/null || true
+        if [ -n "$subnet" ]; then
+            ifconfig "$interface" "$ip" netmask "$subnet" up
+        else
+            ip addr add "$ip/24" dev "$interface"
+            ip link set "$interface" up
+        fi
+        if [ -n "$router" ]; then
+            for r in $router; do
+                route del default 2>/dev/null || true
+                route add default gw "$r" dev "$interface" 2>/dev/null || true
+                break
+            done
+        fi
+        if [ -n "$dns" ]; then
+            : > /etc/resolv.conf
+            for d in $dns; do
+                echo "nameserver $d" >> /etc/resolv.conf
+            done
+        fi
+        echo "DHCP bound: $interface IP=$ip GW=$router DNS=$dns"
+        ;;
+esac

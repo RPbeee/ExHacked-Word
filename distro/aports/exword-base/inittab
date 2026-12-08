@@ -1,0 +1,6 @@
+::sysinit:/etc/init.d/rcS
+tty1::respawn:/sbin/getty 38400 tty1 linux
+ttyGS0::respawn:/sbin/getty -L 115200 ttyGS0 vt100
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/hwclock -w
+::shutdown:/bin/umount -a -r

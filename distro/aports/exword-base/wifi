@@ -1,0 +1,80 @@
+#!/bin/sh
+SYS=/sys/class/net/wlan0
+if [ ! -d "$SYS" ]; then
+    echo "wlan0 not found! Check: dmesg | grep -i winc"
+    exit 1
+fi
+sync_time() {
+    echo "Syncing system clock via NTP (needed for HTTPS/apk)..."
+    ntpd -n -q -p pool.ntp.org 2>/dev/null || ntpd -n -q -p time.cloudflare.com 2>/dev/null || true
+    date
+}
+case "$1" in
+    status|"")
+        cat "$SYS/winc_status"
+        ip addr show wlan0
+        ;;
+    scan)
+        echo "Scanning 2.4GHz Wi-Fi..."
+        echo 1 > "$SYS/winc_scan"
+        i=0
+        while [ "$i" -lt 24 ]; do
+            usleep 500000 2>/dev/null || sleep 1
+            if ! grep -q '^# scanning' "$SYS/winc_scan"; then
+                break
+            fi
+            i=$((i + 1))
+        done
+        cat "$SYS/winc_scan"
+        ;;
+    connect)
+        if [ -z "${2:-}" ]; then
+            echo "Usage: wifi connect <SSID> [PASSWORD]"
+            exit 1
+        fi
+        ip link set wlan0 up
+        if [ -n "${3:-}" ]; then
+            echo "$2 $3" > "$SYS/winc_connect"
+        else
+            echo "$2" > "$SYS/winc_connect"
+        fi
+        echo "Connecting to '$2'..."
+        i=0
+        while [ "$i" -lt 15 ]; do
+            if grep -q "link=UP" "$SYS/winc_status"; then
+                echo "Connected! Running DHCP..."
+                udhcpc -i wlan0 -n -q -t 5 -s /etc/udhcpc/udhcpc.script && sync_time
+                exit $?
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+        echo "Timed out waiting for link=UP. Check dmesg."
+        cat "$SYS/winc_status"
+        exit 1
+        ;;
+    save)
+        if [ -z "${2:-}" ]; then
+            echo "Usage: wifi save <SSID> [PASSWORD]"
+            exit 1
+        fi
+        cat > /etc/wifi.conf << WEOF
+WIFI_SSID='$2'
+WIFI_PASS='${3:-}'
+WEOF
+        chmod 600 /etc/wifi.conf
+        echo "Saved Wi-Fi config to /etc/wifi.conf (will auto-connect on boot)."
+        ;;
+    dhcp)
+        ip link set wlan0 up
+        udhcpc -i wlan0 -n -q -t 5 -s /etc/udhcpc/udhcpc.script && sync_time
+        ;;
+    disconnect)
+        echo disconnect > "$SYS/winc_connect"
+        echo "Disconnecting..."
+        ;;
+    *)
+        echo "Usage: wifi {status|scan|connect <SSID> [PASS]|save <SSID> [PASS]|dhcp|disconnect}"
+        exit 1
+        ;;
+esac

@@ -31,3 +31,7 @@ name.txt
 __pycache__/
 *.pyc
 *.pyo
+
+# Distro build outputs and signing keys (NEVER commit the private key)
+/distro/out/
+/distro/keys/

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Switch EX-word A7 CPU power profile:
+#   eco    : RUN-mode ondemand (327.7 <-> 475.2 MHz @ 1.00V, ~64% lower active CPU power)
+#   low    : powersave locked at 327.7 MHz @ 1.00V
+#   turbo  : userspace locked at 720 MHz @ 1.125V HSRUN
+CPU=/sys/devices/system/cpu/cpu0/cpufreq
+[ -d "$CPU" ] || { echo "cpufreq not available"; exit 1; }
+case "${1:-status}" in
+    eco)
+        echo 475200 > "$CPU/scaling_max_freq"
+        echo ondemand > "$CPU/scaling_governor"
+        echo "CPU mode: eco (ondemand 327.7-475.2 MHz @ 1.00V)"
+        ;;
+    low|powersave)
+        echo 475200 > "$CPU/scaling_max_freq"
+        echo powersave > "$CPU/scaling_governor"
+        echo "CPU mode: low (powersave 327.7 MHz @ 1.00V)"
+        ;;
+    turbo|max)
+        echo userspace > "$CPU/scaling_governor"
+        echo 720000 > "$CPU/scaling_max_freq"
+        echo 720000 > "$CPU/scaling_setspeed"
+        echo "CPU mode: turbo (720 MHz @ 1.125V HSRUN)"
+        ;;
+    toggle)
+        cur=$(cat "$CPU/scaling_cur_freq")
+        if [ "$cur" -gt 500000 ]; then
+            exec "$0" eco
+        else
+            exec "$0" turbo
+        fi
+        ;;
+    status|*)
+        echo "gov=$(cat "$CPU/scaling_governor") cur=$(cat "$CPU/scaling_cur_freq")kHz max=$(cat "$CPU/scaling_max_freq")kHz"
+        ;;
+esac

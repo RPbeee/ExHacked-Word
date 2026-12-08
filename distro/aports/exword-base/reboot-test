@@ -1,0 +1,6 @@
+#!/bin/sh
+# Reboot EX-word directly into TEST MENU without holding any key combo!
+if [ -w /sys/class/power_supply/exword-battery/reboot_mode ]; then
+    echo test > /sys/class/power_supply/exword-battery/reboot_mode
+fi
+exec reboot "$@"

@@ -1,0 +1,76 @@
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run /tmp /boot
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o size=16M tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs -o size=8M tmpfs /run 2>/dev/null || true
+mount -t tmpfs -o size=32M tmpfs /tmp 2>/dev/null || true
+mount -o remount,rw / 2>/dev/null || true
+mount -t vfat -o noatime /dev/mmcblk0p1 /boot 2>/dev/null || true
+
+# First boot of a flashed image: grow the root partition to the whole SD card
+# (in the background; progress in /var/log/exword-firstboot.log)
+if [ -e /etc/exword/firstboot/resize-rootfs ] && command -v exword-firstboot >/dev/null 2>&1; then
+    echo "First boot: expanding the root file system in the background..." > /dev/tty1
+    exword-firstboot resize >> /var/log/exword-firstboot.log 2>&1 &
+fi
+
+# Enable compressed RAM swap (zram0, LZ4, zero microSD wear)
+if [ -b /dev/zram0 ] && [ -d /sys/block/zram0 ]; then
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo 96M > /sys/block/zram0/disksize 2>/dev/null || true
+    mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
+    echo 0  > /proc/sys/vm/page-cluster 2>/dev/null || true
+    echo 60 > /proc/sys/vm/swappiness   2>/dev/null || true
+fi
+
+# Enable disk swapfile as lower-priority fallback if created manually
+[ -f /swapfile ] && swapon -p 10 /swapfile 2>/dev/null || true
+
+hostname -F /etc/hostname 2>/dev/null || hostname exword-dy890
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
+
+# Quiet console kernel logs
+echo 4 > /proc/sys/kernel/printk 2>/dev/null || true
+
+# Auto-connect saved Wi-Fi profile in background if /etc/wifi.conf exists
+if [ -f /etc/wifi.conf ] && [ -d /sys/class/net/wlan0 ]; then
+    (
+        sleep 1
+        . /etc/wifi.conf
+        if [ -n "${WIFI_SSID:-}" ]; then
+            wifi connect "$WIFI_SSID" "${WIFI_PASS:-}" >/tmp/wifi-boot.log 2>&1 || true
+        fi
+    ) &
+fi
+
+# Start sshd automatically if installed
+if [ -x /usr/sbin/sshd ]; then
+    [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1
+    /usr/sbin/sshd 2>/dev/null || true
+fi
+
+PRETTY_NAME="Alpine Linux"
+[ -r /etc/os-release ] && . /etc/os-release
+echo "" > /dev/tty1
+echo "====================================================" > /dev/tty1
+echo "  $PRETTY_NAME (armv7) on CASIO EX-word DY890"       > /dev/tty1
+if [ -e /etc/exword/firstboot/set-root-password ]; then
+    echo "  Login: root (you will be asked to set a password)" > /dev/tty1
+elif grep -q '^root::' /etc/shadow 2>/dev/null; then
+    echo "  Login: root (no password yet; run passwd)"      > /dev/tty1
+else
+    echo "  Login: root"                                    > /dev/tty1
+fi
+echo "  Wi-Fi: wifi scan / wifi connect <SSID> <PASS>"    > /dev/tty1
+echo "         wifi save <SSID> <PASS>  (auto on boot)"   > /dev/tty1
+if [ -x /usr/bin/startx ]; then
+    echo "  GUI:   startx -- vt1  (Xorg + i3wm + Vivante)" > /dev/tty1
+elif command -v exword-install-gui >/dev/null 2>&1; then
+    echo "  GUI:   connect Wi-Fi, then run: exword-install-gui" > /dev/tty1
+fi
+echo "====================================================" > /dev/tty1

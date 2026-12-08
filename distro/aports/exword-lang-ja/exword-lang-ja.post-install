@@ -1,0 +1,6 @@
+#!/bin/sh
+# Default to Japan time unless a time zone was already chosen
+if [ ! -e /etc/localtime ]; then
+	cp /usr/share/exword-lang-ja/localtime /etc/localtime
+fi
+exit 0

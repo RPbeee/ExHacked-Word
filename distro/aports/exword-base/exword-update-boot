@@ -1,0 +1,42 @@
+#!/bin/sh
+# exword-update-boot <dir>
+#
+# Copy boot files (ZIMAGE, EXWORD.DTB, UPDADN_Z.BIN) from <dir> to the FAT32
+# boot partition that the stock TEST MENU -> OS UPDATE loader reads.
+# Called from the linux-exword / exword-bootloader install scripts.
+#
+# The previous file is kept as <name>.old so a bad kernel can be rolled back
+# from a PC by renaming it. Each file is written to a temporary name, synced,
+# then renamed, so a power loss never leaves a half-written ZIMAGE.
+#
+# EXWORD_BOOT_DIR=<path> overrides the destination (default /boot, which must
+# then be a mounted vfat file system).
+set -eu
+
+src="${1:?usage: exword-update-boot <dir>}"
+boot="${EXWORD_BOOT_DIR:-/boot}"
+
+if [ -z "${EXWORD_BOOT_DIR:-}" ] && ! grep -qs " $boot vfat " /proc/mounts; then
+    echo "exword-update-boot: $boot is not a mounted FAT partition; nothing copied." >&2
+    echo "exword-update-boot: copy the files in $src to partition 1 of the SD card by hand." >&2
+    exit 0
+fi
+
+changed=0
+for f in "$src"/*; do
+    [ -f "$f" ] || continue
+    name="${f##*/}"
+    dst="$boot/$name"
+    if [ -f "$dst" ] && cmp -s "$f" "$dst"; then
+        continue
+    fi
+    [ -f "$dst" ] && cp "$dst" "$dst.old"
+    cp "$f" "$boot/.$name.new"
+    sync
+    mv -f "$boot/.$name.new" "$dst"
+    echo "exword-update-boot: updated $dst"
+    changed=1
+done
+sync
+[ "$changed" = 1 ] && echo "exword-update-boot: reboot (TEST MENU -> OS UPDATE) to use the new files."
+exit 0

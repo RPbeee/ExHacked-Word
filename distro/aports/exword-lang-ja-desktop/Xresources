@@ -1,0 +1,4 @@
+! Japanese (double-width) glyphs for xterm; ASCII stays DejaVu Sans Mono
+XTerm*faceNameDoublesize: IPAexGothic
+! fcitx5 draws its own candidate window; avoid core-font fontset preedit
+XTerm*preeditType: Root

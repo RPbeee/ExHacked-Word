@@ -1,0 +1,8 @@
+/dev/mmcblk0p2	/	ext4	defaults,noatime	0 1
+/dev/mmcblk0p1	/boot	vfat	defaults,noatime,nofail	0 0
+proc		/proc	proc	defaults		0 0
+sysfs		/sys	sysfs	defaults		0 0
+devpts		/dev/pts devpts	gid=5,mode=620		0 0
+tmpfs		/tmp	tmpfs	defaults,size=32M	0 0
+tmpfs		/run	tmpfs	defaults,size=8M	0 0
+tmpfs		/dev/shm tmpfs	defaults,size=16M	0 0

@@ -1,0 +1,2 @@
+#!/bin/sh
+exword-update-boot /usr/share/exword-bootloader

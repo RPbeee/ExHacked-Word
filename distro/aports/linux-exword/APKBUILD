@@ -1,0 +1,41 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+#
+# Packages the zImage + DTB produced by kernel/make_kernel.sh (cross-built in
+# Docker by distro/scripts/build-kernel.sh). Building Linux natively under
+# armv7 emulation would take hours, so this APKBUILD takes the binaries that
+# build-packages.sh stages next to it:
+#   gui-ZIMAGE gui-EXWORD.DTB  (EXWORD_GUI=1: DRM/KMS, etnaviv, touch, CMA)
+#   cui-ZIMAGE cui-EXWORD.DTB  (EXWORD_GUI=0: fbdev only, most free RAM)
+# All EX-word drivers are built in; there are no modules.
+. "$startdir/../../distro.conf"
+
+pkgname=linux-exword
+pkgver=$KERNEL_VERSION${BUILD_DATE:+_git$BUILD_DATE}
+pkgrel=${BUILD_REL:-0}
+pkgdesc="Linux $KERNEL_VERSION for the CASIO EX-word DY890 (GUI build: DRM/KMS + Vivante GPU)"
+url="$DISTRO_HOME_URL"
+arch="armv7"
+license="GPL-2.0-only"
+depends="exword-base !linux-exword-cui"
+subpackages="$pkgname-cui:_cui"
+install="$pkgname.post-install $pkgname.post-upgrade
+	$pkgname-cui.post-install $pkgname-cui.post-upgrade"
+options="!check !strip !tracedeps !fhs"
+source="gui-ZIMAGE gui-EXWORD.DTB cui-ZIMAGE cui-EXWORD.DTB"
+
+_install_flavor() {
+	local flavor=$1 dest=$2
+	install -Dm644 "$srcdir"/$flavor-ZIMAGE "$dest"/usr/share/$pkgname/$flavor/ZIMAGE
+	install -Dm644 "$srcdir"/$flavor-EXWORD.DTB "$dest"/usr/share/$pkgname/$flavor/EXWORD.DTB
+}
+
+package() {
+	_install_flavor gui "$pkgdir"
+}
+
+_cui() {
+	pkgdesc="Linux $KERNEL_VERSION for the CASIO EX-word DY890 (CUI build: fbdev only, max free RAM)"
+	depends="exword-base !linux-exword"
+	_install_flavor cui "$subpkgdir"
+}

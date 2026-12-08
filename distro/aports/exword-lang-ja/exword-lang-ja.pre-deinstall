@@ -1,0 +1,6 @@
+#!/bin/sh
+# Back to UTC if the time zone is still the one this package set
+if cmp -s /etc/localtime /usr/share/exword-lang-ja/localtime; then
+	rm -f /etc/localtime
+fi
+exit 0

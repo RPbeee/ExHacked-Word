@@ -3,10 +3,17 @@ export MESA_GL_VERSION_OVERRIDE=2.1
 if ! grep -q 'Driver "armada"' /etc/X11/xorg.conf.d/10-exword.conf 2>/dev/null; then
     export ETNA_MESA_DEBUG=no_ts,linear_pe
 fi
-[ -f /usr/local/lib/libglycin_fix.so ] && export LD_PRELOAD=/usr/local/lib/libglycin_fix.so
+for _glycin in /usr/lib/libglycin_fix.so /usr/local/lib/libglycin_fix.so; do
+    [ -f "$_glycin" ] && { export LD_PRELOAD="$_glycin"; break; }
+done
 [ -f "$HOME/.Xresources" ] && xrdb -merge "$HOME/.Xresources"
 xsetroot -solid "#1e1e2e"
 # Auto screen sleep after 3 min idle (MIPI-DBI DISPOFF+SLPIN via DRM DPMS)
 xset +dpms 2>/dev/null || true
 xset dpms 180 180 180 2>/dev/null || true
+# Add-on hooks (e.g. exword-lang-ja-desktop: Japanese input method)
+for _hook in /etc/exword/xinitrc.d/*.sh; do
+    [ -r "$_hook" ] && . "$_hook"
+done
+unset _hook
 exec i3

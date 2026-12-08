@@ -1,0 +1,58 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+#
+# Xorg (modesetting + Glamor on the GC600) + i3wm desktop from config/x11/.
+# build-packages.sh stages the files from config/x11/ next to this APKBUILD.
+# Needs the GUI kernel (linux-exword).
+. "$startdir/../../distro.conf"
+
+pkgname=exword-desktop
+pkgver=$DISTRO_VERSION${BUILD_DATE:+_git$BUILD_DATE}
+pkgrel=${BUILD_REL:-0}
+pkgdesc="$DISTRO_NAME desktop: Xorg + Vivante GC600 Glamor + i3wm for the EX-word DY890"
+url="$DISTRO_HOME_URL"
+arch="armv7"
+license="MIT"
+depends="
+	exword-base
+	linux-exword
+	xorg-server xinit xf86-input-evdev
+	mesa-dri-gallium mesa-demos
+	i3wm dmenu xterm xsetroot xset xrdb
+	font-dejavu font-misc-misc
+	alsa-utils
+	"
+install="$pkgname.post-install"
+options="!check"
+builddir="$srcdir"
+source="
+	10-exword.conf
+	xserverrc
+	xinitrc
+	Xresources
+	i3.config
+	mpv.conf
+	exword-status
+	glycin_fix.c
+	glycin_fix.sh
+	"
+
+build() {
+	# GTK3/glycin 128 MiB workaround, see glycin_fix.c
+	${CC:-gcc} $CFLAGS -shared -fPIC -Wall glycin_fix.c -o libglycin_fix.so $LDFLAGS -ldl
+}
+
+package() {
+	install -Dm644 "$srcdir"/10-exword.conf "$pkgdir"/etc/X11/xorg.conf.d/10-exword.conf
+	install -Dm755 "$srcdir"/exword-status "$pkgdir"/usr/bin/exword-status
+	install -Dm755 "$srcdir"/libglycin_fix.so "$pkgdir"/usr/lib/libglycin_fix.so
+	install -Dm644 "$srcdir"/glycin_fix.sh "$pkgdir"/etc/profile.d/glycin_fix.sh
+
+	# Per-user defaults; post-install also gives them to root
+	local skel="$pkgdir"/etc/skel
+	install -Dm755 "$srcdir"/xserverrc "$skel"/.xserverrc
+	install -Dm755 "$srcdir"/xinitrc "$skel"/.xinitrc
+	install -Dm644 "$srcdir"/Xresources "$skel"/.Xresources
+	install -Dm644 "$srcdir"/i3.config "$skel"/.config/i3/config
+	install -Dm644 "$srcdir"/mpv.conf "$skel"/.config/mpv/mpv.conf
+}

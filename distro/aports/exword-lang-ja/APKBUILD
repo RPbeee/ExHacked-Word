@@ -1,0 +1,34 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+#
+# Japanese language pack, common part: LANG=ja_JP.UTF-8 wherever the terminal
+# can draw Japanese, and Japan time (JST) as the default time zone. Pulled in
+# by exword-lang-ja-console (CUI) or exword-lang-ja-desktop (GUI).
+# Note: musl has no Japanese message catalog, so libc/BusyBox messages stay
+# English; programs that ship their own Japanese translation (GTK apps, ...)
+# switch to Japanese.
+. "$startdir/../../distro.conf"
+
+pkgname=exword-lang-ja
+pkgver=$DISTRO_VERSION${BUILD_DATE:+_git$BUILD_DATE}
+pkgrel=${BUILD_REL:-0}
+pkgdesc="$DISTRO_NAME Japanese language pack (LANG=ja_JP.UTF-8, JST)"
+url="$DISTRO_HOME_URL"
+arch="noarch"
+license="MIT"
+depends="exword-base"
+makedepends="tzdata"
+install="$pkgname.post-install $pkgname.pre-deinstall"
+options="!check"
+source="exword-lang-ja.sh"
+builddir="$srcdir"
+
+build() {
+	# Ship only the one zone file instead of depending on all of tzdata
+	cp /usr/share/zoneinfo/Asia/Tokyo "$srcdir"/localtime
+}
+
+package() {
+	install -Dm644 "$srcdir"/exword-lang-ja.sh "$pkgdir"/etc/profile.d/exword-lang-ja.sh
+	install -Dm644 "$srcdir"/localtime "$pkgdir"/usr/share/$pkgname/localtime
+}

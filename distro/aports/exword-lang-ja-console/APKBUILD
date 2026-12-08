@@ -1,0 +1,23 @@
+# Contributor: ExHacked-Word builders <noreply@exhacked.invalid>
+# Maintainer: ExHacked-Word builders <noreply@exhacked.invalid>
+#
+# Japanese display on the LCD console (CUI): logging in on tty1 starts yaft,
+# a framebuffer terminal with Japanese glyphs. Display only: Japanese input
+# on the console would need uim-fep, which pulls in GTK3 and Python.
+. "$startdir/../../distro.conf"
+
+pkgname=exword-lang-ja-console
+pkgver=$DISTRO_VERSION${BUILD_DATE:+_git$BUILD_DATE}
+pkgrel=${BUILD_REL:-0}
+pkgdesc="$DISTRO_NAME Japanese console: yaft on the LCD (display only)"
+url="$DISTRO_HOME_URL"
+arch="noarch"
+license="MIT"
+depends="exword-lang-ja yaft"
+options="!check"
+# zz-: runs after the other profile.d scripts (PATH, PS1, first-boot password)
+source="zz-exword-yaft.sh"
+
+package() {
+	install -Dm644 "$srcdir"/zz-exword-yaft.sh "$pkgdir"/etc/profile.d/zz-exword-yaft.sh
+}

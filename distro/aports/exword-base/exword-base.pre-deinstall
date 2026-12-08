@@ -1,0 +1,7 @@
+#!/bin/sh
+# Put Alpine's own files back
+for f in inittab fstab hosts hostname; do
+	[ -e /etc/$f.alpine ] && mv -f /etc/$f.alpine /etc/$f
+done
+ln -sfn ../usr/lib/os-release /etc/os-release
+exit 0
