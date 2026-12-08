@@ -18,6 +18,7 @@
 /* ---- Load addresses (inside verified 128 MiB DRAM 0x60000000..0x67FFFFFF) ---- */
 #define ZIMAGE_ADDR     0x61000000u
 #define DTB_ADDR        0x63000000u
+#define BOOT_STACK_TOP  0x63780000u  /* dedicated bootloader stack (grows down) */
 /* The stock RTOS MMU/L1 table (TTBR0=0x62200000, 16 KiB, see docs/HARDWARE.md) is
  * still live while we load from SD, and the RTOS data area follows it (0x622xxxxx).
  * The zImage window must therefore end below it (issue #162). Real zImage is ~4.4 MiB. */
@@ -78,7 +79,14 @@ void boot_main(void);
 
 __attribute__((section(".text.entry"), naked))
 void _start(void) {
-    __asm__ volatile("b boot_main\n");
+    /* Switch off the stock RTOS stack (it may live inside the 0x61000000..
+     * zImage/DTB load range) onto a dedicated stack just above this image
+     * (image @ 0x63700080, ~tens of KiB; stack grows down from 0x63780000,
+     * clear of zImage 0x61000000+24MiB and DTB 0x63000000+2MiB). */
+    __asm__ volatile(
+        "ldr sp, =%c0\n"
+        "b boot_main\n"
+        :: "i"(BOOT_STACK_TOP));
 }
 
 /* ---- Minimal LCD Console (2x font: 54 cols x 30 rows) ---- */
