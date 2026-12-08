@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0
 #include <linux/clk.h>
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
@@ -6,6 +6,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
@@ -781,3 +782,5 @@ static struct platform_driver exword_cpufreq_platform_driver = {
 	},
 };
 builtin_platform_driver(exword_cpufreq_platform_driver);
+
+MODULE_LICENSE("GPL");

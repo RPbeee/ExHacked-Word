@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0+
+// SPDX-License-Identifier: GPL-2.0
 /*
  * CASIO EX-word DY890 Resistive Touchscreen Driver (ROHM BU21029MUV on LPI2C1)
  *
