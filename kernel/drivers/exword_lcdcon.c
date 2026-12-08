@@ -215,10 +215,11 @@ static void exword_con_write(struct console *con, const char *s, unsigned int co
 	unsigned long flags;
 	unsigned int i;
 
-	if (!lcd_base || !gpio1_base)
-		return;
-
 	raw_spin_lock_irqsave(&lcd_lock, flags);
+	if (!lcd_base || !gpio1_base) {
+		raw_spin_unlock_irqrestore(&lcd_lock, flags);
+		return;
+	}
 	for (i = 0; i < count; i++) {
 		char c = s[i];
 		if (c == '\r') {
@@ -251,13 +252,28 @@ static struct console exword_console = {
 
 void exword_lcdcon_handover(void)
 {
+	void __iomem *lcd, *gpio;
 	unsigned long flags;
 
+	/* Stop new ->write() calls first; may sleep, so no lock held here. */
 	unregister_console(&exword_console);
+
+	/*
+	 * Publish NULL under the same lock ->write() takes, so any in-flight
+	 * write finishes before the mappings are torn down.
+	 */
 	raw_spin_lock_irqsave(&lcd_lock, flags);
+	lcd = lcd_base;
+	gpio = gpio1_base;
 	lcd_base = NULL;
 	gpio1_base = NULL;
 	raw_spin_unlock_irqrestore(&lcd_lock, flags);
+
+	/* iounmap() may sleep: must be outside the raw spinlock. */
+	if (lcd)
+		iounmap(lcd);
+	if (gpio)
+		iounmap(gpio);
 }
 
 static int __init exword_lcdcon_init(void)
@@ -266,8 +282,15 @@ static int __init exword_lcdcon_init(void)
 
 	gpio1_base = ioremap(EXWORD_RGPIO1_PA, SZ_4K);
 	lcd_base   = ioremap(EXWORD_LCD_PA, SZ_4K);
-	if (!gpio1_base || !lcd_base)
+	if (!gpio1_base || !lcd_base) {
+		if (gpio1_base)
+			iounmap(gpio1_base);
+		if (lcd_base)
+			iounmap(lcd_base);
+		gpio1_base = NULL;
+		lcd_base = NULL;
 		return -ENOMEM;
+	}
 
 	/* Clear screen once Linux takes over the LCD */
 	for (r = 0; r < ROWS; r++)
