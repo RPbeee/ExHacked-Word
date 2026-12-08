@@ -7,8 +7,8 @@
  *   2. Power on SD card slot (PTD6=HIGH, PTD1/2/7..10=ALT8, PCC2_USDHC0=ON).
  *   3. Initialize SD/SDHC card via polling uSDHC0 (0x40370000) (zero IRQ, zero DMA).
  *   4. Mount FAT32/FAT16 root directory and load:
- *        - ZIMAGE     -> 0x61000000 (max ~32 MiB)
- *        - EXWORD.DTB -> 0x63000000 (max ~4 MiB)
+ *        - ZIMAGE     -> 0x61000000 (max 16 MiB, must end below live L1 table 0x62200000)
+ *        - EXWORD.DTB -> 0x63000000 (max 2 MiB)
  *   5. Program CNTFRQ (Secure mode), clean+invalidate all D-cache levels (L1+L2),
  *      invalidate I-cache, switch to SVC mode with IRQ/FIQ disabled, disable MMU/caches,
  *      and jump to zImage(r0=0, r1=0xFFFFFFFF, r2=0x63000000).
@@ -18,8 +18,15 @@
 /* ---- Load addresses (inside verified 128 MiB DRAM 0x60000000..0x67FFFFFF) ---- */
 #define ZIMAGE_ADDR     0x61000000u
 #define DTB_ADDR        0x63000000u
-#define ZIMAGE_MAX_SZ   (24u * 1024u * 1024u)
+/* The stock RTOS MMU/L1 table (TTBR0=0x62200000, 16 KiB, see docs/HARDWARE.md) is
+ * still live while we load from SD, and the RTOS data area follows it (0x622xxxxx).
+ * The zImage window must therefore end below it (issue #162). Real zImage is ~4.4 MiB. */
+#define L1_TABLE_ADDR   0x62200000u
+#define ZIMAGE_MAX_SZ   (16u * 1024u * 1024u)   /* 0x61000000..0x61FFFFFF */
 #define DTB_MAX_SZ      (2u * 1024u * 1024u)
+_Static_assert(ZIMAGE_ADDR + ZIMAGE_MAX_SZ <= L1_TABLE_ADDR, "zImage window overlaps live L1 table");
+_Static_assert(ZIMAGE_ADDR + ZIMAGE_MAX_SZ <= DTB_ADDR, "zImage window overlaps DTB window");
+_Static_assert(DTB_ADDR + DTB_MAX_SZ <= 0x63700000u, "DTB window overlaps bootloader image");
 #define ARCH_TIMER_FREQ 1000000u   /* i.MX 7ULP SYSCTR / Arch Timer (verified from DUMP.jpg) */
 
 /* ---- LCD / GPIO / ROM helpers ---- */
