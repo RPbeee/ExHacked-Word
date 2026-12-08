@@ -1483,19 +1483,19 @@ static int exword_winc_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(&pdev->dev, "ATWINC1500 SPI init failed: %d (chip_id=0x%08x)\n",
 			ret, w->chip_id);
-		goto err_free;
+		goto err_power_off;
 	}
 
 	ret = winc_boot_ethernet_mode(w);
 	if (ret)
-		goto err_free;
+		goto err_power_off;
 
 	eth_hw_addr_set(ndev, w->mac_addr);
 	w->hw_ready = true;
 
 	ret = register_netdev(ndev);
 	if (ret)
-		goto err_free;
+		goto err_power_off;
 
 	netif_carrier_off(ndev);
 	platform_set_drvdata(pdev, ndev);
@@ -1504,14 +1504,36 @@ static int exword_winc_probe(struct platform_device *pdev)
 	if (IS_ERR(w->worker)) {
 		ret = PTR_ERR(w->worker);
 		unregister_netdev(ndev);
-		goto err_free;
+		goto err_power_off;
 	}
 
 	return 0;
 
+err_power_off:
+	w->hw_ready = false;
+	winc_hw_power_off(w);
 err_free:
 	free_netdev(ndev);
 	return ret;
+}
+
+/* Stop the worker and cut Wi-Fi power unless suspend already did. */
+static void winc_stop_and_power_off(struct exword_winc *w)
+{
+	w->stop_worker = true;
+	if (w->worker && !IS_ERR(w->worker)) {
+		kthread_stop(w->worker);
+		w->worker = NULL;
+	}
+
+	mutex_lock(&w->bus_lock);
+	if (w->hw_ready || w->need_reinit) {
+		w->hw_ready = false;
+		w->need_reinit = false;
+		winc_hw_power_off(w);
+	}
+	w->suspended = true;
+	mutex_unlock(&w->bus_lock);
 }
 
 static void exword_winc_remove(struct platform_device *pdev)
@@ -1519,12 +1541,18 @@ static void exword_winc_remove(struct platform_device *pdev)
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct exword_winc *w = netdev_priv(ndev);
 
-	w->stop_worker = true;
-	if (w->worker && !IS_ERR(w->worker))
-		kthread_stop(w->worker);
-	skb_queue_purge(&w->tx_queue);
 	unregister_netdev(ndev);
+	winc_stop_and_power_off(w);
+	skb_queue_purge(&w->tx_queue);
 	free_netdev(ndev);
+}
+
+static void exword_winc_shutdown(struct platform_device *pdev)
+{
+	struct net_device *ndev = platform_get_drvdata(pdev);
+
+	if (ndev)
+		winc_stop_and_power_off(netdev_priv(ndev));
 }
 
 static const struct of_device_id exword_winc_of_match[] = {
@@ -1536,6 +1564,7 @@ MODULE_DEVICE_TABLE(of, exword_winc_of_match);
 static struct platform_driver exword_winc_driver = {
 	.probe  = exword_winc_probe,
 	.remove = exword_winc_remove,
+	.shutdown = exword_winc_shutdown,
 	.driver = {
 		.name           = "exword-winc1500",
 		.of_match_table = exword_winc_of_match,
