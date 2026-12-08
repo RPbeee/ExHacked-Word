@@ -570,6 +570,15 @@ static void boot_linux_handover(uint32_t zimage_pa, uint32_t dtb_pa, uint32_t cn
         "mcr p15, 0, r6, c14, c0, 0\n"
         "isb sy\n"
 
+        /* Disable D-cache (SCTLR.C) first so nothing (incl. the prefetcher)
+         * can re-allocate lines while we clean+invalidate. The asm below
+         * uses registers only (no stack/data access). */
+        "mrc p15, 0, r0, c1, c0, 0\n"
+        "bic r0, r0, #0x00000004\n"    /* C */
+        "mcr p15, 0, r0, c1, c0, 0\n"
+        "dsb sy\n"
+        "isb sy\n"
+
         /* Clean & invalidate all D-cache levels (ARMv7 ARM standard sequence) */
         "dmb sy\n"
         "mrc p15, 1, r0, c0, c0, 1\n"   /* CLIDR */
@@ -613,7 +622,7 @@ static void boot_linux_handover(uint32_t zimage_pa, uint32_t dtb_pa, uint32_t cn
         "dsb sy\n"
         "isb sy\n"
 
-        /* Disable MMU (bit0), D-cache (bit2), Branch Pred (bit11), I-cache (bit12) */
+        /* Disable MMU (bit0), Branch Pred (bit11), I-cache (bit12); C already cleared above */
         "mrc p15, 0, r0, c1, c0, 0\n"
         "bic r0, r0, #0x00000005\n"     /* M | C */
         "bic r0, r0, #0x00001800\n"     /* Z | I */
