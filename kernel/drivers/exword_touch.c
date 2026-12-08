@@ -182,6 +182,20 @@ static void exword_lpi2c1_init(struct exword_touch *ts)
 	writel(0x00000000U, i2c + LPI2C_MFCR);
 }
 
+/*
+ * All callers run in process context (probe / delayed work / PM), so sleep
+ * between polls instead of busy-waiting. Spin briefly first for the common
+ * fast case, then back off with usleep_range() so a stuck bus does not stall
+ * the CPU for tens of ms.
+ */
+static inline void exword_lpi2c1_poll_delay(int i)
+{
+	if (i < 4)
+		udelay(10);
+	else
+		usleep_range(50, 100);
+}
+
 static int exword_lpi2c1_check_err(struct exword_touch *ts)
 {
 	void __iomem *i2c = ts->i2c_base;
@@ -201,12 +215,12 @@ static int exword_lpi2c1_wait_tx_room(struct exword_touch *ts)
 	void __iomem *i2c = ts->i2c_base;
 	int i;
 
-	for (i = 0; i < 2000; i++) {
+	for (i = 0; i < 300; i++) {
 		if (exword_lpi2c1_check_err(ts) < 0)
 			return -EIO;
 		if ((readl(i2c + LPI2C_MFSR) & 0x7U) < 4U)
 			return 0;
-		udelay(10);
+		exword_lpi2c1_poll_delay(i);
 	}
 	return -ETIMEDOUT;
 }
@@ -216,7 +230,7 @@ static int exword_lpi2c1_wait_stop(struct exword_touch *ts)
 	void __iomem *i2c = ts->i2c_base;
 	int i;
 
-	for (i = 0; i < 2000; i++) {
+	for (i = 0; i < 300; i++) {
 		u32 msr;
 
 		if (exword_lpi2c1_check_err(ts) < 0)
@@ -226,12 +240,12 @@ static int exword_lpi2c1_wait_stop(struct exword_touch *ts)
 			writel(LPI2C_MSR_SDF, i2c + LPI2C_MSR);
 			return 0;
 		}
-		udelay(10);
+		exword_lpi2c1_poll_delay(i);
 	}
 	return -ETIMEDOUT;
 }
 
-static int exword_lpi2c1_tx(struct exword_touch *ts, const u8 *buf, size_t len)
+static int __exword_lpi2c1_tx(struct exword_touch *ts, const u8 *buf, size_t len)
 {
 	void __iomem *i2c = ts->i2c_base;
 	size_t i;
@@ -261,11 +275,12 @@ static int exword_lpi2c1_tx(struct exword_touch *ts, const u8 *buf, size_t len)
 	return exword_lpi2c1_wait_stop(ts);
 }
 
-static int exword_lpi2c1_rx(struct exword_touch *ts, u8 *buf, size_t len)
+static int __exword_lpi2c1_rx(struct exword_touch *ts, u8 *buf, size_t len)
 {
 	void __iomem *i2c = ts->i2c_base;
 	size_t got = 0;
-	int timeout = 4000;
+	int timeout = 600;
+	int poll = 0;
 	int ret;
 
 	if (!len || len > 256)
@@ -292,7 +307,7 @@ static int exword_lpi2c1_rx(struct exword_touch *ts, u8 *buf, size_t len)
 			buf[got++] = readl(i2c + LPI2C_MRDR) & 0xffU;
 			continue;
 		}
-		udelay(10);
+		exword_lpi2c1_poll_delay(poll++);
 	}
 	if (got < len)
 		return -ETIMEDOUT;
@@ -303,6 +318,49 @@ static int exword_lpi2c1_rx(struct exword_touch *ts, u8 *buf, size_t len)
 	writel(LPI2C_MTDR_STOP, i2c + LPI2C_MTDR);
 
 	return exword_lpi2c1_wait_stop(ts);
+}
+
+/*
+ * On error/timeout the master may still own the bus (e.g. after a NAK or a
+ * stalled transfer). Drop any queued commands and issue a STOP so SDA/SCL
+ * are released, then wait briefly for the stop to complete.
+ */
+static void exword_lpi2c1_abort(struct exword_touch *ts)
+{
+	void __iomem *i2c = ts->i2c_base;
+	int i;
+
+	writel(readl(i2c + LPI2C_MCR) | LPI2C_MCR_RTF | LPI2C_MCR_RRF,
+	       i2c + LPI2C_MCR);
+	writel(LPI2C_MSR_ERR_MASK | LPI2C_MSR_SDF, i2c + LPI2C_MSR);
+	writel(LPI2C_MTDR_STOP, i2c + LPI2C_MTDR);
+
+	for (i = 0; i < 40; i++) {
+		if (readl(i2c + LPI2C_MSR) & LPI2C_MSR_SDF) {
+			writel(LPI2C_MSR_SDF, i2c + LPI2C_MSR);
+			break;
+		}
+		exword_lpi2c1_poll_delay(i);
+	}
+	writel(LPI2C_MSR_ERR_MASK, i2c + LPI2C_MSR);
+}
+
+static int exword_lpi2c1_tx(struct exword_touch *ts, const u8 *buf, size_t len)
+{
+	int ret = __exword_lpi2c1_tx(ts, buf, len);
+
+	if (ret)
+		exword_lpi2c1_abort(ts);
+	return ret;
+}
+
+static int exword_lpi2c1_rx(struct exword_touch *ts, u8 *buf, size_t len)
+{
+	int ret = __exword_lpi2c1_rx(ts, buf, len);
+
+	if (ret && ret != -EINVAL)
+		exword_lpi2c1_abort(ts);
+	return ret;
 }
 
 static int rohm_write_reg(struct exword_touch *ts, u8 page, u8 reg, u8 val,
