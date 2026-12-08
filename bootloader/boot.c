@@ -555,6 +555,47 @@ static uint32_t fat_load_file(const char *name11, uint8_t *dst, uint32_t max_sz)
     return file_sz;
 }
 
+/*
+ * Quiesce A7-side state left by the stock RTOS / this bootloader before Linux.
+ * Deliberately NOT touched (see PR for rationale):
+ *   - eDMA0/DMAMUX0 (0x41008000/0x41020000): shared with the M4 audio path and
+ *     programmed by exword_audio; Linux drivers expect M4-owned state intact.
+ *   - WDOG0 (M4/A7 reset path used by exword_power) and WDOG1 (0x403D0000):
+ *     measured EN=0 (docs/HARDWARE.md); WDOG regs are write-once after unlock.
+ *   - SYSCTR (0x410A2000) CNTCR: left as the RTOS configured it (1 MHz).
+ */
+#define GICD_BASE      0x40021000u
+#define GICC_BASE      0x40022000u
+#define GICD_CTLR      (*(volatile uint32_t *)(GICD_BASE + 0x000u))
+#define GICD_ICENABLER(n) (*(volatile uint32_t *)(GICD_BASE + 0x180u + 4u * (n)))
+#define GICD_ICPENDR(n)   (*(volatile uint32_t *)(GICD_BASE + 0x280u + 4u * (n)))
+#define GICC_CTLR      (*(volatile uint32_t *)(GICC_BASE + 0x000u))
+#define GIC_NREGS      5u   /* GICD_TYPER=0xFC04 -> 160 IRQs */
+
+static void quiesce_peripherals(void) {
+    /* Arch timer: mask + disable A7 physical and virtual timers */
+    uint32_t zero = 0;
+    __asm__ volatile("mcr p15, 0, %0, c14, c2, 1" :: "r"(zero)); /* CNTP_CTL */
+    __asm__ volatile("mcr p15, 0, %0, c14, c3, 1" :: "r"(zero)); /* CNTV_CTL */
+    __asm__ volatile("isb sy" ::: "memory");
+
+    /* uSDHC0: stop forcing SDCLK, mask all status events and signals, clear status */
+    SD_INT_SIGEN  = 0;
+    SD_INT_STATEN = 0;
+    SD_INT_STAT   = 0xFFFFFFFFu;
+    SD_VEND_SPEC &= ~(1u << 8);   /* FRC_SDCLK_ON */
+    dsb();
+
+    /* GIC-400: CPU interface + distributor off, disable and clear all pending IRQs */
+    GICC_CTLR = 0;
+    GICD_CTLR = 0;
+    for (uint32_t i = 0; i < GIC_NREGS; i++) {
+        GICD_ICENABLER(i) = 0xFFFFFFFFu;
+        GICD_ICPENDR(i)   = 0xFFFFFFFFu;
+    }
+    dsb();
+}
+
 /* ---- Clean+Invalidate all ARMv7 D-cache levels, disable MMU/caches, jump to Linux ---- */
 __attribute__((noreturn, naked))
 static void boot_linux_handover(uint32_t zimage_pa, uint32_t dtb_pa, uint32_t cntfrq) {
@@ -682,5 +723,6 @@ void boot_main(void) {
 
     con_fg = 0xFFE0u;
     puts_lcd("5. JUMPING TO LINUX KERNEL...\n");
+    quiesce_peripherals();
     boot_linux_handover(ZIMAGE_ADDR, DTB_ADDR, ARCH_TIMER_FREQ);
 }
