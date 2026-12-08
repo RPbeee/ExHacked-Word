@@ -8,6 +8,7 @@
 # The previous file is kept as <name>.old so a bad kernel can be rolled back
 # from a PC by renaming it. Each file is written to a temporary name, synced,
 # then renamed, so a power loss never leaves a half-written ZIMAGE.
+# /boot is normally read-only; it is remounted rw only while writing.
 #
 # EXWORD_BOOT_DIR=<path> overrides the destination (default /boot, which must
 # then be a mounted vfat file system).
@@ -20,6 +21,19 @@ if [ -z "${EXWORD_BOOT_DIR:-}" ] && ! grep -qs " $boot vfat " /proc/mounts; then
     echo "exword-update-boot: $boot is not a mounted FAT partition; nothing copied." >&2
     echo "exword-update-boot: copy the files in $src to partition 1 of the SD card by hand." >&2
     exit 0
+fi
+
+# /boot is mounted read-only (power-loss safety); open it for writing only for
+# the duration of this update and always put it back.
+remounted=0
+if [ -z "${EXWORD_BOOT_DIR:-}" ]; then
+    if mount -o remount,rw "$boot"; then
+        remounted=1
+        trap 'sync; mount -o remount,ro "$boot" 2>/dev/null || true' EXIT
+    else
+        echo "exword-update-boot: cannot remount $boot read-write." >&2
+        exit 1
+    fi
 fi
 
 changed=0
