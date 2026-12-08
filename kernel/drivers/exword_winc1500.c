@@ -1054,6 +1054,9 @@ static void winc_do_connect(struct exword_winc *w, const char *ssid, const char 
 static int winc_hw_power_on(struct exword_winc *w);
 static int winc_reinit_locked(struct exword_winc *w);
 
+/* Max TX frames sent per worker iteration before RX is serviced */
+#define WINC_TX_BUDGET	8
+
 static int winc_worker_fn(void *arg)
 {
 	struct exword_winc *w = arg;
@@ -1063,6 +1066,7 @@ static int winc_worker_fn(void *arg)
 	while (!kthread_should_stop() && !w->stop_worker) {
 		bool did_work = false;
 		bool irqn_low;
+		unsigned int tx_budget;
 
 		try_to_freeze();
 		mutex_lock(&w->bus_lock);
@@ -1105,8 +1109,12 @@ static int winc_worker_fn(void *arg)
 			did_work = true;
 		}
 
-		/* Drain TX Ethernet queue */
-		while (!skb_queue_empty(&w->tx_queue)) {
+		/*
+		 * Drain TX Ethernet queue, bounded per iteration so that RX
+		 * polling and bus_lock release are never starved by a TX burst
+		 * (#156). Leftover frames are sent on the next iteration.
+		 */
+		for (tx_budget = WINC_TX_BUDGET; tx_budget; tx_budget--) {
 			struct sk_buff *skb = skb_dequeue(&w->tx_queue);
 			if (!skb)
 				break;
