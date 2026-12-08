@@ -335,8 +335,11 @@ static void exword_restore_run_voltage(struct exword_cpufreq *data)
 		if (!data->stock_raise_requested)
 			return;
 		ret = exword_stock_set_voltage(data, false);
-	} else {
+	} else if (data->vdd) {
 		ret = regulator_set_voltage(data->vdd, data->run_uv, data->run_uv);
+	} else {
+		/* No HSRUN voltage control (default build): nothing to restore. */
+		return;
 	}
 	if (ret)
 		dev_err(data->dev, "failed to restore A7 RUN voltage: %d\n", ret);
