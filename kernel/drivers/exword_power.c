@@ -916,17 +916,65 @@ halt:
 /* ---------------- Suspend to RAM (SMC1 STOP + Power key / lid polling) ---------------- */
 #ifdef CONFIG_SUSPEND
 
+/*
+ * C0SC/C0V writes cross into the TPM counter clock domain and take a few
+ * counter clocks to latch. Called with IRQs off during suspend, so poll the
+ * readback with a bounded udelay loop (never unbounded).
+ */
+#define TPM_SYNC_TRIES       1000u
+
+static bool exword_tpm_wait_c0sc(struct exword_power *ep, u32 mask, u32 want)
+{
+	unsigned int i;
+
+	for (i = 0; i < TPM_SYNC_TRIES; i++) {
+		if ((readl_relaxed(ep->tpm + TPM_C0SC) & mask) == want)
+			return true;
+		udelay(1);
+	}
+	return false;
+}
+
+static void exword_tpm_clear_ch0f(struct exword_power *ep)
+{
+	unsigned int i;
+
+	for (i = 0; i < TPM_SYNC_TRIES; i++) {
+		writel_relaxed(TPM_STATUS_CH0F, ep->tpm + TPM_STATUS);
+		if (!(readl_relaxed(ep->tpm + TPM_STATUS) & TPM_STATUS_CH0F))
+			break;
+		udelay(1);
+	}
+	dsb();
+}
+
 static void exword_tpm_arm(struct exword_power *ep, u32 ticks)
 {
 	u32 mod = readl_relaxed(ep->tpm + TPM_MOD);	/* 2^width - 1, free-running */
-	u32 val;
+	u32 val, c0v, i;
 
 	if (mod != U32_MAX)
 		ticks = min(ticks, mod >> 1);
-	writel_relaxed(TPM_STATUS_CH0F, ep->tpm + TPM_STATUS);
-	writel_relaxed((readl_relaxed(ep->tpm + TPM_CNT) + ticks) & mod, ep->tpm + TPM_C0V);
-	val = readl_relaxed(ep->tpm + TPM_C0SC) & ~TPM_C0SC_MODE_MASK;
+	ticks = max(ticks, 1u);
+
+	/* Make sure the channel is really stopped before touching C0V */
+	val = readl_relaxed(ep->tpm + TPM_C0SC) & ~(TPM_C0SC_MODE_MASK | TPM_C0SC_CHIE);
+	writel_relaxed(val, ep->tpm + TPM_C0SC);
+	exword_tpm_wait_c0sc(ep, TPM_C0SC_MODE_MASK | TPM_C0SC_CHIE, 0);
+	exword_tpm_clear_ch0f(ep);
+
+	c0v = (readl_relaxed(ep->tpm + TPM_CNT) + ticks) & mod;
+	writel_relaxed(c0v, ep->tpm + TPM_C0V);
+	for (i = 0; i < TPM_SYNC_TRIES; i++) {		/* wait for C0V to latch */
+		if (readl_relaxed(ep->tpm + TPM_C0V) == c0v)
+			break;
+		udelay(1);
+	}
+
 	writel_relaxed(val | TPM_C0SC_SW_COMPARE | TPM_C0SC_CHIE, ep->tpm + TPM_C0SC);
+	exword_tpm_wait_c0sc(ep, TPM_C0SC_MODE_MASK | TPM_C0SC_CHIE,
+			     TPM_C0SC_SW_COMPARE | TPM_C0SC_CHIE);
+	dsb();
 }
 
 static void exword_tpm_disarm(struct exword_power *ep)
@@ -935,7 +983,8 @@ static void exword_tpm_disarm(struct exword_power *ep)
 
 	/* Same as tpm_set_state_shutdown(); tick_resume() re-programs it */
 	writel_relaxed(val & ~(TPM_C0SC_MODE_MASK | TPM_C0SC_CHIE), ep->tpm + TPM_C0SC);
-	writel_relaxed(TPM_STATUS_CH0F, ep->tpm + TPM_STATUS);
+	exword_tpm_wait_c0sc(ep, TPM_C0SC_MODE_MASK | TPM_C0SC_CHIE, 0);
+	exword_tpm_clear_ch0f(ep);
 }
 
 static void exword_stop_wfi(struct exword_power *ep)
@@ -1056,7 +1105,10 @@ static void exword_power_setup_wake_timer(struct exword_power *ep)
 	unsigned long rate;
 	u32 prescale;
 
-	np = of_find_compatible_node(NULL, NULL, "fsl,imx7ulp-tpm");
+	for_each_compatible_node(np, NULL, "fsl,imx7ulp-tpm") {
+		if (of_device_is_available(np))
+			break;		/* keeps the np reference */
+	}
 	if (!np)
 		return;
 
@@ -1074,6 +1126,11 @@ static void exword_power_setup_wake_timer(struct exword_power *ep)
 	ep->tpm_ticks_per_ms = (u32)((rate >> prescale) / 1000u);
 	if (!ep->tpm_ticks_per_ms)
 		goto fail;
+	/* a free-running TPM with MOD == 0 never advances: compare cannot fire */
+	if (!readl_relaxed(ep->tpm + TPM_MOD))
+		goto fail;
+	/* SUSPEND_POLL_MS * ticks_per_ms must not overflow u32 */
+	ep->tpm_ticks_per_ms = min(ep->tpm_ticks_per_ms, U32_MAX / SUSPEND_POLL_MS);
 
 	dev_info(ep->dev, "suspend wakeup tick: TPM5 %lu Hz / %u -> %u ticks/ms, poll %u ms\n",
 		 rate, 1u << prescale, ep->tpm_ticks_per_ms, SUSPEND_POLL_MS);
