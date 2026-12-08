@@ -827,18 +827,30 @@ static void exword_crtc_atomic_flush(struct drm_crtc *crtc,
 				     struct drm_atomic_state *state)
 {
 	struct exword_drm_dev *exdev = drm_to_exword(crtc->dev);
+	struct drm_pending_vblank_event *event;
 	int idx;
 
-	if (!crtc->state->active)
-		return;
-	if (!drm_dev_enter(&exdev->drm, &idx))
-		return;
+	if (crtc->state->active && drm_dev_enter(&exdev->drm, &idx)) {
+		mutex_lock(&exdev->bus_lock);
+		exword_flush_dirty_locked(exdev);
+		mutex_unlock(&exdev->bus_lock);
 
-	mutex_lock(&exdev->bus_lock);
-	exword_flush_dirty_locked(exdev);
-	mutex_unlock(&exdev->bus_lock);
+		drm_dev_exit(idx);
+	}
 
-	drm_dev_exit(idx);
+	/*
+	 * No hardware vblank here (vblank is not initialised): complete any
+	 * pending page-flip / commit event ourselves, otherwise userspace
+	 * waits for the flip-complete event until it times out.  Must run on
+	 * every path (inactive CRTC, unplugged device) so events never leak.
+	 */
+	event = crtc->state->event;
+	if (event) {
+		crtc->state->event = NULL;
+		spin_lock_irq(&crtc->dev->event_lock);
+		drm_crtc_send_vblank_event(crtc, event);
+		spin_unlock_irq(&crtc->dev->event_lock);
+	}
 }
 
 static void exword_crtc_atomic_enable(struct drm_crtc *crtc,
