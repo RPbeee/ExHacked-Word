@@ -18,6 +18,7 @@
 /* ---- Load addresses (inside verified 128 MiB DRAM 0x60000000..0x67FFFFFF) ---- */
 #define ZIMAGE_ADDR     0x61000000u
 #define DTB_ADDR        0x63000000u
+#define BOOT_STACK_TOP  0x63780000u  /* dedicated bootloader stack (grows down) */
 #define ZIMAGE_MAX_SZ   (24u * 1024u * 1024u)
 #define DTB_MAX_SZ      (2u * 1024u * 1024u)
 #define ARCH_TIMER_FREQ 1000000u   /* i.MX 7ULP SYSCTR / Arch Timer (verified from DUMP.jpg) */
@@ -71,7 +72,14 @@ void boot_main(void);
 
 __attribute__((section(".text.entry"), naked))
 void _start(void) {
-    __asm__ volatile("b boot_main\n");
+    /* Switch off the stock RTOS stack (it may live inside the 0x61000000..
+     * zImage/DTB load range) onto a dedicated stack just above this image
+     * (image @ 0x63700080, ~tens of KiB; stack grows down from 0x63780000,
+     * clear of zImage 0x61000000+24MiB and DTB 0x63000000+2MiB). */
+    __asm__ volatile(
+        "ldr sp, =%c0\n"
+        "b boot_main\n"
+        :: "i"(BOOT_STACK_TOP));
 }
 
 /* ---- Minimal LCD Console (2x font: 54 cols x 30 rows) ---- */
