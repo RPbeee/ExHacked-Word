@@ -10,7 +10,7 @@ fi
 # no control characters (newline, CR, tab, ...) in either.
 wifi_validate() {
     case "$1$2" in
-        *[![:print:]]*)
+        *[[:cntrl:]]*)
             echo "SSID/password must not contain control characters or newlines"
             return 1 ;;
     esac
@@ -105,12 +105,33 @@ case "$1" in
         [ -f "$CONF" ] || exit 0
         ssid=""
         pass=""
-        while IFS='=' read -r k v; do
-            case "$k" in
-                WIFI_SSID) ssid=$v ;;
-                WIFI_PASS) pass=$v ;;
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                WIFI_SSID=*) ssid=${line#WIFI_SSID=} ;;
+                WIFI_PASS=*) pass=${line#WIFI_PASS=} ;;
             esac
         done < "$CONF"
+        # Backward compatibility with legacy single-quoted /etc/wifi.conf
+        case "$ssid" in
+            \'*\')
+                inner=${ssid#\'}
+                inner=${inner%\'}
+                case "$inner" in
+                    *\'*) ;;
+                    *) ssid=$inner ;;
+                esac
+                ;;
+        esac
+        case "$pass" in
+            \'*\')
+                inner=${pass#\'}
+                inner=${inner%\'}
+                case "$inner" in
+                    *\'*) ;;
+                    *) pass=$inner ;;
+                esac
+                ;;
+        esac
         [ -n "$ssid" ] || exit 0
         wifi_validate "$ssid" "$pass" || exit 1
         exec "$0" connect "$ssid" "$pass"
