@@ -40,6 +40,11 @@ static inline void isb(void) { __asm__ volatile("isb sy" ::: "memory"); }
 
 volatile uint32_t g_fault = 0;
 
+/* Private stack for UND/ABT handlers: SP_und/SP_abt are banked and are
+ * not initialised by the stock RTOS state we are launched from, so the
+ * handlers must not rely on them (#30). */
+uint32_t g_exc_stack[64] __attribute__((aligned(8)));
+
 void dumper_main(void);
 
 __attribute__((section(".text.entry"), naked))
@@ -54,6 +59,7 @@ void _vectors(void) {
         "b .\n"
         "b .\n"
         "_und_handler:\n"
+        "ldr sp, =g_exc_stack+256\n"
         "push {r0, r1}\n"
         "ldr r0, =g_fault\n"
         "mov r1, #1\n"
@@ -61,6 +67,7 @@ void _vectors(void) {
         "pop {r0, r1}\n"
         "movs pc, lr\n"
         "_dabt_handler:\n"
+        "ldr sp, =g_exc_stack+256\n"
         "push {r0, r1}\n"
         "ldr r0, =g_fault\n"
         "mov r1, #2\n"
@@ -94,6 +101,15 @@ static uint32_t safe_write32(uint32_t addr, uint32_t val) {
         :: "r"(val), "r"(addr) : "memory"
     );
     return g_fault;
+}
+
+/* Clean+invalidate the D-cache line holding VA (DCCIMVAC) so that
+ * accesses through our Strongly-Ordered scratch mapping cannot collide
+ * with dirty/stale cacheable lines of the same PA left by the RTOS. */
+static void dcache_flush_va(uint32_t va) {
+    dsb();
+    __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(va & ~31u) : "memory");
+    dsb();
 }
 
 static void lcd_cmd(uint8_t c) {
@@ -289,6 +305,10 @@ static void dump_periph_line(const char *tag, uint32_t base, uint32_t o0, uint32
 
 void dumper_main(void) {
     uint32_t my_vbar = (uint32_t)_vectors;
+    uint32_t sctlr;
+    __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
+    sctlr &= ~(1u << 13); /* SCTLR.V=0: use VBAR, not high vectors */
+    __asm__ volatile("mcr p15, 0, %0, c1, c0, 0" :: "r"(sctlr));
     __asm__ volatile("mcr p15, 0, %0, c12, c0, 0" :: "r"(my_vbar));
     isb();
 
@@ -345,6 +365,7 @@ void dumper_main(void) {
         puthex(b, 2); putc_lcd(':'); /* printed BEFORE touching bus! */
         uint32_t sec_mb = ((uint32_t)b << 4) | 0xFu;
         map_1mb(l1_base, 0x5F0u, sec_mb);
+        dcache_flush_va(prb_va);
         uint32_t orig = safe_read32(prb_va, &f0);
         if (f0) {
             con_fg = 0xF800u; puts_lcd("AB"); con_fg = 0xFFFFu;
@@ -359,18 +380,21 @@ void dumper_main(void) {
                 if ((b >= 0x68u && b <= 0x6Fu) || (b >= 0x88u && b <= 0x8Fu)) {
                     uint8_t prev = b - 8u;
                     map_1mb(l1_base, 0x5F1u, ((uint32_t)prev << 4) | 0xFu);
+                    dcache_flush_va(0x5F1FF000u);
                     uint32_t pv = safe_read32(0x5F1FF000u, &f0);
                     if (!f0 && pv == pat) alias = prev;
                     unmap_1mb(l1_base, 0x5F1u);
                 }
                 if (!alias && b >= 0x80u) {
                     map_1mb(l1_base, 0x5F1u, ((uint32_t)(b - 0x20u) << 4) | 0xFu);
+                    dcache_flush_va(0x5F1FF000u);
                     uint32_t pv = safe_read32(0x5F1FF000u, &f0);
                     if (!f0 && pv == pat) alias = b - 0x20u;
                     unmap_1mb(l1_base, 0x5F1u);
                 }
             }
             safe_write32(prb_va, orig);
+            dcache_flush_va(prb_va);
             if (f_w || f0) {
                 con_fg = 0xF800u; puts_lcd("AB"); con_fg = 0xFFFFu;
             } else if (rd != pat) {
