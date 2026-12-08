@@ -218,6 +218,7 @@ safe_umount() {
 # rootfs mount point is never deleted with rm -rf (only rmdir, which fails
 # harmlessly while anything is still mounted).
 cleanup() {
+    local rc=$?
     trap - EXIT INT TERM
     set +e
     if [ -n "${MNT:-}" ] && [ -d "$MNT" ]; then
@@ -236,7 +237,10 @@ cleanup() {
     if [ -n "${DL_DIR:-}" ] && [ -d "$DL_DIR" ]; then
         rm -rf -- "$DL_DIR"
     fi
-    return "$UNMOUNT_FAILED"
+    if [ "$rc" -eq 0 ] && [ "$UNMOUNT_FAILED" -ne 0 ]; then
+        exit 1
+    fi
+    exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
