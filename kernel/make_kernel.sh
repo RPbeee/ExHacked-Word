@@ -442,6 +442,10 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable ARM_PATCH_PHYS_VIRT \
     --enable AUTO_ZRELADDR \
     --enable ARM_THUMB \
+    --enable ARM_PATCH_IDIV \
+    --disable HZ_PERIODIC \
+    --enable NO_HZ_IDLE \
+    --enable HIGH_RES_TIMERS \
     --enable AEABI \
     --enable VFP \
     --enable NEON \
@@ -537,6 +541,7 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable BLOCK \
     --enable PARTITION_ADVANCED \
     --enable MSDOS_PARTITION \
+    --enable EFI_PARTITION \
     --enable VFAT_FS \
     --enable NLS_CODEPAGE_437 \
     --enable NLS_ISO8859_1 \
@@ -625,6 +630,10 @@ make -C "$SRC" O="$OBJ" olddefconfig
 REQUIRED_SYMS=(
     CONFIG_MMU=y
     CONFIG_SOC_IMX7ULP=y
+    CONFIG_ARM_PATCH_IDIV=y
+    CONFIG_NO_HZ_IDLE=y
+    CONFIG_HIGH_RES_TIMERS=y
+    CONFIG_EFI_PARTITION=y
     CONFIG_MULTIUSER=y
     CONFIG_COMPAT_32BIT_TIME=y
     CONFIG_MODULES=y
