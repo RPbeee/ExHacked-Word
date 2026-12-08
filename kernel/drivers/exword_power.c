@@ -826,14 +826,24 @@ static void exword_power_off(void)
 		val = (readl(ep->scg1 + 0x14) & ~GENMASK(27, 24)) | (3u << 24);
 		writel(val, ep->scg1 + 0x14); /* RCCR -> FIRC */
 
-		pmctrl = readl(ep->smc1 + 0x10) & ~GENMASK(6, 5);
-		writel(pmctrl, ep->smc1 + 0x10); /* RUNM = 0 (RUN) */
+		pmctrl = readl(ep->smc1 + 0x10) & ~GENMASK(9, 8);
+		writel(pmctrl, ep->smc1 + 0x10); /* RUNM[9:8] = 0 (RUN) */
 		for (i = 0; i < 10000; i++) {
 			if ((readl(ep->smc1 + 0x18) & 0xffu) == 0x01u)
 				break;
 			udelay(1);
 		}
-		exword_mu_rpc(MU_CMD_PMIC_SET, &zero, sizeof(zero), NULL, NULL);
+		if (i < 10000) {
+			/* Wait for PMC1_STATUS[LDOVLF] (bit 8) to clear before lowering voltage */
+			for (i = 0; i < 10000; i++) {
+				if (!(readl(ep->pmc1 + 0x20) & BIT(8)))
+					break;
+				udelay(1);
+			}
+		}
+		/* Only drop the PMIC voltage once RUN mode is confirmed and LDO settled */
+		if (i < 10000)
+			exword_mu_rpc(MU_CMD_PMIC_SET, &zero, sizeof(zero), NULL, NULL);
 	}
 
 	/*
