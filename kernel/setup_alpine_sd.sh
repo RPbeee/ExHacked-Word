@@ -313,7 +313,7 @@ echo ">>> Installing Xorg + Vivante Mesa (etnaviv/kmsro) + i3wm + fonts + ALSA..
 apk add --no-cache \
     xorg-server xinit xf86-input-evdev \
     mesa-dri-gallium mesa-demos \
-    i3wm dmenu xterm xsetroot \
+    i3wm dmenu xterm xsetroot xset xrdb \
     font-dejavu font-misc-misc \
     alsa-utils
 
