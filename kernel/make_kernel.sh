@@ -443,6 +443,7 @@ make -C "$SRC" O="$OBJ" allnoconfig
     --enable AUTO_ZRELADDR \
     --enable ARM_THUMB \
     --enable ARM_PATCH_IDIV \
+    --disable HZ_PERIODIC \
     --enable NO_HZ_IDLE \
     --enable HIGH_RES_TIMERS \
     --enable AEABI \
