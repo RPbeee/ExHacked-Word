@@ -1,9 +1,37 @@
 #!/bin/sh
-SYS=/sys/class/net/wlan0
+SYS=${WIFI_SYS:-/sys/class/net/wlan0}
+CONF=${WIFI_CONF:-/etc/wifi.conf}
 if [ ! -d "$SYS" ]; then
     echo "wlan0 not found! Check: dmesg | grep -i winc"
     exit 1
 fi
+# Reject values that could corrupt the config file or sysfs command:
+# SSID 1-32 bytes, passphrase empty (open) / 8-63 chars / 64 hex,
+# no control characters (newline, CR, tab, ...) in either.
+wifi_validate() {
+    case "$1$2" in
+        *[![:print:]]*)
+            echo "SSID/password must not contain control characters or newlines"
+            return 1 ;;
+    esac
+    n=$(printf '%s' "$1" | wc -c)
+    if [ "$n" -lt 1 ] || [ "$n" -gt 32 ]; then
+        echo "SSID must be 1-32 bytes"
+        return 1
+    fi
+    if [ -n "$2" ]; then
+        n=$(printf '%s' "$2" | wc -c)
+        if [ "$n" -eq 64 ]; then
+            case "$2" in
+                *[!0-9a-fA-F]*) echo "64-char key must be hex"; return 1 ;;
+            esac
+        elif [ "$n" -lt 8 ] || [ "$n" -gt 63 ]; then
+            echo "WPA passphrase must be 8-63 chars (or 64 hex)"
+            return 1
+        fi
+    fi
+    return 0
+}
 sync_time() {
     echo "Syncing system clock via NTP (needed for HTTPS/apk)..."
     ntpd -n -q -p pool.ntp.org 2>/dev/null || ntpd -n -q -p time.cloudflare.com 2>/dev/null || true
@@ -58,12 +86,34 @@ case "$1" in
             echo "Usage: wifi save <SSID> [PASSWORD]"
             exit 1
         fi
-        cat > /etc/wifi.conf << WEOF
-WIFI_SSID='$2'
-WIFI_PASS='${3:-}'
-WEOF
-        chmod 600 /etc/wifi.conf
-        echo "Saved Wi-Fi config to /etc/wifi.conf (will auto-connect on boot)."
+        wifi_validate "$2" "${3:-}" || exit 1
+        # Plain key=value file, never sourced (parsed by "wifi autoconnect").
+        # umask 077 + temp file + mv so the password is never world-readable
+        # and a partial write never replaces a good config.
+        umask 077
+        tmp=$(mktemp "$CONF.XXXXXX") || exit 1
+        if ! printf 'WIFI_SSID=%s\nWIFI_PASS=%s\n' "$2" "${3:-}" > "$tmp" ||
+           ! chmod 600 "$tmp" || ! mv -f "$tmp" "$CONF"; then
+            rm -f "$tmp"
+            echo "Failed to save $CONF"
+            exit 1
+        fi
+        echo "Saved Wi-Fi config to $CONF (will auto-connect on boot)."
+        ;;
+    autoconnect)
+        # Used by rcS. Parses /etc/wifi.conf without sourcing it.
+        [ -f "$CONF" ] || exit 0
+        ssid=""
+        pass=""
+        while IFS='=' read -r k v; do
+            case "$k" in
+                WIFI_SSID) ssid=$v ;;
+                WIFI_PASS) pass=$v ;;
+            esac
+        done < "$CONF"
+        [ -n "$ssid" ] || exit 0
+        wifi_validate "$ssid" "$pass" || exit 1
+        exec "$0" connect "$ssid" "$pass"
         ;;
     dhcp)
         ip link set wlan0 up

@@ -41,10 +41,7 @@ echo 4 > /proc/sys/kernel/printk 2>/dev/null || true
 if [ -f /etc/wifi.conf ] && [ -d /sys/class/net/wlan0 ]; then
     (
         sleep 1
-        . /etc/wifi.conf
-        if [ -n "${WIFI_SSID:-}" ]; then
-            wifi connect "$WIFI_SSID" "${WIFI_PASS:-}" >/tmp/wifi-boot.log 2>&1 || true
-        fi
+        wifi autoconnect >/tmp/wifi-boot.log 2>&1 || true
     ) &
 fi
 
