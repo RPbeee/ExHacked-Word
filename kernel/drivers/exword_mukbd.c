@@ -17,6 +17,16 @@
  *     3. Maps all 48 physical keys (exact 9x8 table extracted from M4 @ 0x1ffd0e14)
  *        with full multi-key rollover (Shift + key, Ctrl + C, Fn layer for 0-9
  *        and shell symbols).
+ *
+ *   Lid (Hall sensor on PTB7, 1 = open / 0 = closed):
+ *     Stock M4 arms PCTLB_PCR7 (either edge, 0x1ffd772a) and its ISR 0x1ffd7782
+ *     forwards every lid edge to the A7 / M4 power task. With Linux on A7 that
+ *     ends in a spurious reset, so at probe this driver
+ *       - disables M4 lid monitoring via MU command 0x8002 arg=0
+ *         (dispatcher 0x1ffd5510 -> 0x1ffd7844(0): clears 0x1ffea028), and
+ *       - clears PCTLB_PCR7 IRQC like M4's own 0x1ffd77fc,
+ *     then debounces PTB7 itself and reports SW_LID (closed -> LCD sleep).
+ *     The polarity matches M4 0x1ffd7718 / boot check 0x1ffe2612 (PTB7=1 = open).
  */
 #include <linux/delay.h>
 #include <linux/input.h>
@@ -25,12 +35,27 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/workqueue.h>
+
+void exword_drm_set_lid_blank(bool closed);
+int exword_mu_rpc(u16 command, const void *tx, u8 tx_len, void *rx, u8 *rx_len);
+
+void __weak exword_drm_set_lid_blank(bool closed) { }
+int __weak exword_mu_rpc(u16 command, const void *tx, u8 tx_len,
+			 void *rx, u8 *rx_len)
+{
+	return -ENODEV;
+}
 
 #define RGPIO0_PA    0x4100F000UL /* PTA @ +0x00, PTB @ +0x40 */
 #define IOMUXC0_PA   0x4103D000UL /* PTA0..31 @ +0x00, PTB0..19 @ +0x80 */
 #define PCTLA_PA     0x4103F000UL /* GICLR @ +0x88, GICHR @ +0x8C, ISFR @ +0xA0 */
-#define PCTLB_PA     0x41040000UL /* PCR6 @ +0x18, ISFR @ +0xA0 */
+#define PCTLB_PA     0x41040000UL /* PCR6 @ +0x18, PCR7 @ +0x1C, ISFR @ +0xA0 */
+
+#define PTB7_LID_BIT BIT(7)       /* Hall sensor: 1 = open, 0 = closed */
+#define PCR_IRQC_MASK GENMASK(19, 16)
+#define MU_CMD_LID_NOTIFY 0x8002u  /* M4 0x1ffd7844: arg 0 = stop lid events */
 
 #define GPIO_PCOR    0x08u
 #define GPIO_PDIR    0x10u
@@ -157,16 +182,19 @@ struct exword_kbd {
 	u8 stable[NUM_ROWS];
 	u16 emitted[NUM_ROWS][NUM_COLS];
 	bool fn_held;
+	bool lid_raw_prev;
+	bool lid_closed;
 };
 
 static void kbd_silence_m4_irqs(struct exword_kbd *kbd)
 {
-	/* Match M4's own disable routine @ 0x1ffdb5d4 */
+	/* Match M4's own disable routines @ 0x1ffdb5d4 (kbd) & 0x1ffd77fc (lid PTB7) */
 	writel_relaxed(0x0000808Cu, kbd->pctla + 0x8Cu); /* PCTLA_GICHR: PTA18,19,23,31 IRQC=0 */
 	writel_relaxed(0x00006008u, kbd->pctla + 0x88u); /* PCTLA_GICLR: PTA3,13,14 IRQC=0 */
-	writel_relaxed(0x00000000u, kbd->pctlb + 0x18u); /* PCTLB_PCR6:  PTB6 IRQC=0 */
+	writel_relaxed(0x00000000u, kbd->pctlb + 0x18u); /* PCTLB_PCR6:  PTB6 Power IRQC=0 */
+	writel_relaxed(0x00000000u, kbd->pctlb + 0x1Cu); /* PCTLB_PCR7:  PTB7 Lid Hall IRQC=0 */
 	writel_relaxed(readl_relaxed(kbd->pctla + 0xA0u), kbd->pctla + 0xA0u);
-	writel_relaxed(0x00000040u, kbd->pctlb + 0xA0u);
+	writel_relaxed(0x000000C0u, kbd->pctlb + 0xA0u); /* clear PTB6 & PTB7 ISFR */
 	dsb();
 }
 
@@ -267,6 +295,30 @@ static void exword_kbd_poll(struct work_struct *work)
 		}
 	}
 
+	/*
+	 * M4 re-arms PTB6/PTB7 from some of its own paths (e.g. 0x1ffd7e00 ->
+	 * 0x1ffd7750). Silence them again before an edge can reach M4.
+	 */
+	if ((readl_relaxed(kbd->pctlb + 0x18u) | readl_relaxed(kbd->pctlb + 0x1Cu)) &
+	    PCR_IRQC_MASK) {
+		kbd_silence_m4_irqs(kbd);
+		dev_warn_ratelimited(kbd->dev, "M4 re-armed PTB6/PTB7 IRQ, silenced again\n");
+	}
+
+	/* Poll Hall lid sensor on PTB7 (1 = open, 0 = closed) with 2-sample debounce */
+	{
+		bool lid_cur = !(readl_relaxed(kbd->rgpio0 + 0x40u + GPIO_PDIR) & PTB7_LID_BIT);
+
+		if (lid_cur == kbd->lid_raw_prev && lid_cur != kbd->lid_closed) {
+			kbd->lid_closed = lid_cur;
+			pr_info("exword-kbd: lid %s\n", lid_cur ? "closed" : "opened");
+			input_report_switch(kbd->input, SW_LID, lid_cur ? 1 : 0);
+			input_sync(kbd->input);
+			exword_drm_set_lid_blank(lid_cur);
+		}
+		kbd->lid_raw_prev = lid_cur;
+	}
+
 	schedule_delayed_work(&kbd->poll_work, msecs_to_jiffies(POLL_MS));
 }
 
@@ -318,6 +370,15 @@ static int exword_kbd_probe(struct platform_device *pdev)
 	for (r = 0; r < NUM_ROWS; r++)
 		kbd_set_row(kbd, r, false);
 
+	/* Tell M4 to stop acting on lid edges (0x1ffd7844(0)) */
+	{
+		u32 off = 0;
+
+		ret = exword_mu_rpc(MU_CMD_LID_NOTIFY, &off, sizeof(off), NULL, NULL);
+		if (ret)
+			dev_warn(&pdev->dev, "M4 lid notify disable (MU 0x8002) failed: %d\n", ret);
+	}
+
 	kbd->input = devm_input_allocate_device(&pdev->dev);
 	if (!kbd->input)
 		return -ENOMEM;
@@ -327,6 +388,8 @@ static int exword_kbd_probe(struct platform_device *pdev)
 	kbd->input->id.bustype = BUS_HOST;
 	__set_bit(EV_KEY, kbd->input->evbit);
 	__set_bit(EV_REP, kbd->input->evbit);
+	__set_bit(EV_SW, kbd->input->evbit);
+	__set_bit(SW_LID, kbd->input->swbit);
 
 	for (r = 0; r < NUM_ROWS; r++) {
 		for (c = 0; c < NUM_COLS; c++) {
@@ -346,8 +409,14 @@ static int exword_kbd_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	kbd->lid_closed = !(readl_relaxed(kbd->rgpio0 + 0x40u + GPIO_PDIR) & PTB7_LID_BIT);
+	kbd->lid_raw_prev = kbd->lid_closed;
+	input_report_switch(kbd->input, SW_LID, kbd->lid_closed ? 1 : 0);
+	input_sync(kbd->input);
+
 	dev_info(&pdev->dev,
-		 "Direct 9x8 GPIO matrix keyboard active (M4 kbd IRQs silenced; PTA_PDIR=0x%08x PTB_PDIR=0x%08x)\n",
+		 "Direct 9x8 GPIO matrix keyboard active (M4 kbd+lid IRQs silenced; lid=%s PTA=0x%08x PTB=0x%08x)\n",
+		 kbd->lid_closed ? "closed" : "open",
 		 readl_relaxed(kbd->rgpio0 + GPIO_PDIR),
 		 readl_relaxed(kbd->rgpio0 + 0x40u + GPIO_PDIR));
 
@@ -366,6 +435,59 @@ static void exword_kbd_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&kbd->poll_work);
 }
 
+static int exword_kbd_suspend(struct device *dev)
+{
+	struct exword_kbd *kbd = dev_get_drvdata(dev);
+	unsigned int r;
+
+	if (!kbd)
+		return 0;
+
+	cancel_delayed_work_sync(&kbd->poll_work);
+
+	/*
+	 * Keep M4 IRQs silenced, release rows 1..8 and drive row 0 (PTB2) LOW so
+	 * the Power key pulls PTB6 LOW; exword_power samples it while suspended.
+	 */
+	kbd_silence_m4_irqs(kbd);
+	for (r = 1; r < NUM_ROWS; r++)
+		kbd_set_row(kbd, r, false);
+	kbd_set_row(kbd, 0, true);
+	return 0;
+}
+
+static int exword_kbd_resume(struct device *dev)
+{
+	struct exword_kbd *kbd = dev_get_drvdata(dev);
+	unsigned int r;
+
+	if (!kbd)
+		return 0;
+
+	kbd_silence_m4_irqs(kbd);
+	for (r = 0; r < NUM_ROWS; r++)
+		kbd_set_row(kbd, r, false);
+
+	/* Re-sync lid state after wake (e.g. lid opened to wake from suspend) */
+	{
+		bool lid_cur = !(readl_relaxed(kbd->rgpio0 + 0x40u + GPIO_PDIR) & PTB7_LID_BIT);
+
+		kbd->lid_raw_prev = lid_cur;
+		if (lid_cur != kbd->lid_closed) {
+			kbd->lid_closed = lid_cur;
+			input_report_switch(kbd->input, SW_LID, lid_cur ? 1 : 0);
+			input_sync(kbd->input);
+			exword_drm_set_lid_blank(lid_cur);
+		}
+	}
+
+	schedule_delayed_work(&kbd->poll_work, msecs_to_jiffies(30));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(exword_kbd_pm_ops,
+				exword_kbd_suspend, exword_kbd_resume);
+
 static const struct of_device_id exword_kbd_of_match[] = {
 	{ .compatible = "casio,exword-mu-kbd" },
 	{ /* sentinel */ }
@@ -378,6 +500,7 @@ static struct platform_driver exword_kbd_driver = {
 	.driver = {
 		.name           = "exword-mukbd",
 		.of_match_table = exword_kbd_of_match,
+		.pm             = pm_sleep_ptr(&exword_kbd_pm_ops),
 	},
 };
 module_platform_driver(exword_kbd_driver);

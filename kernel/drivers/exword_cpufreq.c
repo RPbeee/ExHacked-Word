@@ -88,6 +88,8 @@ struct exword_cpufreq {
 	bool stock_mu;
 	bool stock_raise_requested;
 	bool boot_freq_applied;
+	bool parked_on_firc;
+	int suspend_index;
 	u32 boot_freq_khz;
 	int run_uv;
 	struct cpufreq_frequency_table table[ARRAY_SIZE(stock_rates) + 3];
@@ -469,12 +471,81 @@ static int exword_cpufreq_target(struct cpufreq_policy *policy,
 	return exword_cpufreq_set_index(data, policy, index, false);
 }
 
+/*
+ * System suspend: step down to the slowest RUN-mode entry (this also leaves
+ * HSRUN and drops the PMIC back to the 1.00 V RUN setting), then park the A7
+ * core mux on the 48 MHz FIRC so exword_power can enter SMC1 STOP from RUN.
+ * policy->cur is left untouched; resume restores the saved table entry.
+ */
+static int exword_cpufreq_suspend(struct cpufreq_policy *policy)
+{
+	struct exword_cpufreq *data = cpufreq_get_driver_data();
+	struct cpufreq_frequency_table *pos;
+	unsigned int low_freq = UINT_MAX;
+	int low = -1;
+	int ret;
+
+	data->suspend_index = cpufreq_frequency_table_get_index(policy, policy->cur);
+
+	cpufreq_for_each_valid_entry(pos, data->table) {
+		if (pos->driver_data <= EXWORD_RUN_MAX_RATE && pos->frequency < low_freq) {
+			low_freq = pos->frequency;
+			low = pos - data->table;
+		}
+	}
+	if (low < 0)
+		return 0;
+
+	ret = exword_cpufreq_set_index(data, policy, low, false);
+	if (ret) {
+		dev_warn(data->dev, "suspend: cannot drop to %u kHz: %d\n", low_freq, ret);
+		return 0;
+	}
+	exword_restore_run_voltage(data);
+
+	ret = clk_set_parent(data->core_mux, data->clocks[FIRC].clk);
+	if (ret) {
+		dev_warn(data->dev, "suspend: cannot park A7 on FIRC: %d\n", ret);
+		return 0;
+	}
+	data->parked_on_firc = true;
+	dev_info(data->dev, "suspend: A7 parked on FIRC %lu kHz (RUN, %u kHz on resume)\n",
+		 clk_get_rate(policy->clk) / 1000,
+		 data->suspend_index >= 0 ? data->table[data->suspend_index].frequency : 0);
+	return 0;
+}
+
+static int exword_cpufreq_resume(struct cpufreq_policy *policy)
+{
+	struct exword_cpufreq *data = cpufreq_get_driver_data();
+	int ret;
+
+	if (data->parked_on_firc) {
+		data->parked_on_firc = false;
+		ret = exword_select_spll(data, data->core_mux);
+		if (ret)
+			dev_err(data->dev, "resume: cannot return A7 to SPLL: %d\n", ret);
+	}
+
+	if (data->suspend_index >= 0) {
+		ret = exword_cpufreq_set_index(data, policy, data->suspend_index, false);
+		if (ret)
+			dev_err(data->dev, "resume: cannot restore %u kHz: %d\n",
+				data->table[data->suspend_index].frequency, ret);
+	}
+	data->suspend_index = -1;
+	policy->cur = clk_get_rate(policy->clk) / 1000;
+	return 0;
+}
+
 static struct cpufreq_driver exword_cpufreq_driver = {
 	.name = "exword-dy890",
 	.init = exword_cpufreq_init,
 	.verify = cpufreq_generic_frequency_table_verify,
 	.target_index = exword_cpufreq_target,
 	.get = cpufreq_generic_get,
+	.suspend = exword_cpufreq_suspend,
+	.resume = exword_cpufreq_resume,
 	.attr = cpufreq_generic_attr,
 };
 

@@ -109,6 +109,8 @@ struct exword_drm_dev {
 	u8 bl_range;
 	bool crtc_blanked;
 	bool bl_blanked;
+	bool lid_blanked;
+	bool pm_blanked;
 	bool panel_sleeping;
 
 	/* Cached RGB565 buffers */
@@ -230,7 +232,8 @@ static void exword_flush_dirty_locked(struct exword_drm_dev *exdev);
 
 static void exword_panel_update_power_locked(struct exword_drm_dev *exdev)
 {
-	bool want_sleep = exdev->crtc_blanked || exdev->bl_blanked;
+	bool want_sleep = exdev->crtc_blanked || exdev->bl_blanked ||
+			  exdev->lid_blanked || exdev->pm_blanked;
 
 	if (want_sleep && !exdev->panel_sleeping) {
 		exword_bl_apply_locked(exdev, 0);
@@ -275,6 +278,20 @@ void exword_drm_panel_poweroff(void)
 	}
 }
 EXPORT_SYMBOL_GPL(exword_drm_panel_poweroff);
+
+void exword_drm_set_lid_blank(bool closed);
+void exword_drm_set_lid_blank(bool closed)
+{
+	struct exword_drm_dev *exdev = exword_drm_instance;
+
+	if (!exdev)
+		return;
+	mutex_lock(&exdev->bus_lock);
+	exdev->lid_blanked = closed;
+	exword_panel_update_power_locked(exdev);
+	mutex_unlock(&exdev->bus_lock);
+}
+EXPORT_SYMBOL_GPL(exword_drm_set_lid_blank);
 
 static int exword_bl_update_status(struct backlight_device *bd)
 {
@@ -1154,6 +1171,35 @@ static void exword_drm_remove(struct platform_device *pdev)
 	vfree(exdev->primary_buf);
 }
 
+static int exword_drm_suspend(struct device *dev)
+{
+	struct exword_drm_dev *exdev = dev_get_drvdata(dev);
+
+	if (!exdev)
+		return 0;
+	mutex_lock(&exdev->bus_lock);
+	exdev->pm_blanked = true;
+	exword_panel_update_power_locked(exdev);
+	mutex_unlock(&exdev->bus_lock);
+	return 0;
+}
+
+static int exword_drm_resume(struct device *dev)
+{
+	struct exword_drm_dev *exdev = dev_get_drvdata(dev);
+
+	if (!exdev)
+		return 0;
+	mutex_lock(&exdev->bus_lock);
+	exdev->pm_blanked = false;
+	exword_panel_update_power_locked(exdev);
+	mutex_unlock(&exdev->bus_lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(exword_drm_pm_ops,
+				exword_drm_suspend, exword_drm_resume);
+
 static const struct of_device_id exword_drm_of_match[] = {
 	{ .compatible = "casio,exword-flexbus-lcd" },
 	{ /* sentinel */ }
@@ -1167,6 +1213,7 @@ static struct platform_driver exword_drm_driver_plt = {
 		.name           = "exword-drm",
 		.of_match_table = exword_drm_of_match,
 		.dev_groups     = exword_drm_groups,
+		.pm             = pm_sleep_ptr(&exword_drm_pm_ops),
 	},
 };
 module_platform_driver(exword_drm_driver_plt);

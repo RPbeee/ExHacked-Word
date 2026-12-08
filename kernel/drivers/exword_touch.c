@@ -685,6 +685,34 @@ static void exword_touch_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&ts->poll_work);
 }
 
+/* The poll work runs on system_wq: keep it off LPI2C while the system sleeps */
+static int exword_touch_suspend(struct device *dev)
+{
+	struct exword_touch *ts = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&ts->poll_work);
+	mutex_lock(&ts->lock);
+	if (ts->touching) {
+		ts->touching = false;
+		input_report_key(ts->input, BTN_TOUCH, 0);
+		input_sync(ts->input);
+	}
+	ts->release_cnt = 0;
+	mutex_unlock(&ts->lock);
+	return 0;
+}
+
+static int exword_touch_resume(struct device *dev)
+{
+	struct exword_touch *ts = dev_get_drvdata(dev);
+
+	schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(EXWORD_POLL_IDLE_MS));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(exword_touch_pm_ops,
+				exword_touch_suspend, exword_touch_resume);
+
 static const struct of_device_id exword_touch_of_match[] = {
 	{ .compatible = "casio,exword-touch" },
 	{ }
@@ -698,6 +726,7 @@ static struct platform_driver exword_touch_driver = {
 		.name = "exword-touch",
 		.of_match_table = exword_touch_of_match,
 		.dev_groups = exword_touch_groups,
+		.pm = pm_sleep_ptr(&exword_touch_pm_ops),
 	},
 };
 module_platform_driver(exword_touch_driver);

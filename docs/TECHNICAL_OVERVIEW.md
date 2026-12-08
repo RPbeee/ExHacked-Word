@@ -148,6 +148,12 @@ Linux ブート前に `dumper.c` を `0x63700080` から実行し、ランタイ
 1. `probe()` 時に M4 自身の割込抑止手順（`0x1ffdb5d4`）と同じく `PCTLA` (`0x4103F000`) / `PCTLB` (`0x41040000`) の列ピン割込を無効化。
 2. `IOMUXC0` (`0x4103D000`) + `RGPIO0` 経由で 9 本の行ピンを順次駆動し、8 本の列ピン（`PTB6`, `PTA3`, `PTA13`, `PTA14`, `PTA18`, `PTA19`, `PTA23`, `PTA31`）を 15ms 周期でポーリング走査（2 サンプルデバウンス）。
 3. M4 ファーム `@0x1ffd0e14` から抽出した 9×8 キーコード表へマッピングし、全キー同時押し（`Shift` / `Ctrl` / `Fn` 数字・記号レイヤ）に対応。
+4. **蓋開閉センサー（Hall, `PTB7`）**: M4 は `PCTLB_PCR7` を両エッジ割込 (`0x1ffd772a`, `IRQC=0xB`) に設定し、ISR `0x1ffd7782` が蓋の開閉ごとに A7 への MU 通知 (`0x1ffd7c04`) または M4 電源タスクへのイベント (`0x1ffd53ba(2, 8)`) を発行します。Linux 稼働中はこれが暴発リセットの原因になるため、`probe()` で
+   - MU コマンド **`0x8002` (`arg=0`)** を送信（M4 ディスパッチャ `0x1ffd5510` グループ0/サブ2 → `0x1ffd7844(0)` が蓋監視フラグ `0x1ffea028` を 0 にし、ISR が通知もイベントも出さなくなる）、
+   - `PCTLB_PCR7 = 0`（M4 自身の `0x1ffd77fc` と同一）＋ `PCTLB_ISFR` bit7 クリア、
+   - 走査ごとに `PCR6`/`PCR7` の `IRQC` を監視し、M4 が再アーム（`0x1ffd7e00` 経由など）したら即座に再抑止、
+
+   の三重で抑止した上で、A7 側で `PTB7` を 2 サンプルデバウンスして標準 **`SW_LID`**（`EV_SW`）を公開します。極性は M4 の `0x1ffd7718` と起動判定 `0x1ffe2612`（`PTB7 = 1` のときのみ復帰続行）から **`1` = 開 / `0` = 閉** と確定。蓋閉じで `exword_drm_set_lid_blank()` により LCD を `DISPOFF`/`SLPIN`、開きで自動復帰します。
 
 ### 4.3 Wi-Fi (`exword_winc1500.c`) と CPUFreq (`exword_cpufreq.c`) のクロック独立化
 
@@ -184,6 +190,46 @@ Linux ブート前に `dumper.c` を `0x63700080` から実行し、ランタイ
   - USB VBUS 検出: `RGPIO0 PTB19` (`0x4100F050` bit19: `1` = USB 給電中, `0` = 電池駆動)
 - 標準の `/sys/class/power_supply/exword-battery` と `/sys/class/power_supply/exword-usb` として公開しています。
 
+### 4.5 蓋センサーとサスペンド to RAM (`exword_mukbd.c` / `exword_power.c`, 実機未検証)
+
+> ★ このセクションの機能はファーム解析とビルド（GUI/CUI 両構成）まで完了しています。実機での動作はまだ確認していません。
+
+電源キー (`PTB6`) と蓋センサー (`PTB7`) は M4 ドメインのピンで、A7 の GIC からは割込を受けられません。純正では M4 がこれらを処理して A7 を MU で起こしますが、Linux 稼働中に M4 側でキー/蓋処理を走らせるとリセットに至るため、**A7 だけで完結する「STOP + 短周期ポーリング」方式**を採りました。
+
+純正 A7 の低電力エントリ (`0x600b0ef4`, SRAM に再配置されて実行) は `PMC1+0x14 &= ~BIT(28)` → `SMC1_PMCTRL.STOPM = 2 (VLPS)` → `WFI` という構成で、M4 が MU 経由で A7 を起こす前提です。Linux 版は M4 に頼らないため、mainline `cpuidle-imx7ulp` と同じ **`STOPM = STOP` + `PSTOPO = PSTOP1`**（システム/バスクロック停止）を使い、`TPM5`（mainline のクロックイベント）の非同期クロックで起床します。
+
+`echo mem > /sys/power/state` の流れ:
+
+1. **全プロセス凍結**（カーネル標準 freezer。`exword-winc1500` ワーカーも `set_freezable()` 化）。
+2. **cpufreq (`.suspend`)**: RUN 最低段へ下げて HSRUN を抜け（PMIC は RUN 電圧 **1.00 V**）、A7 コア mux を **`FIRC` 48 MHz** に退避。`policy->cur` は保持し、`.resume` で SPLL に戻して元の周波数（720 MHz 等）を復元。
+3. **デバイス suspend**:
+   - `exword_drm`: `pm_blanked` でバックライト 0 → `DISPOFF` → `SLPIN`
+   - `exword_winc1500`: 純正 `0x601c94c4` と同じ `PTA0` LOW → 50ms → `PTF6` LOW → 50ms → PMIC `0x4B` reg `0x1B = 0xEE`（ON は `0xEA`）で Wi-Fi 完全電源断
+   - `exword_audio`: 再生/録音停止、Codec・アンプ OFF、`SEMA42_0 GATE0` 解放（M4 が VLPS に入れる）
+   - `exword_mukbd`: 走査停止、行 0 (`PTB2`) を LOW 駆動して電源キーを `PTB6` で読める状態に
+   - `exword_touch` / `exword_power`（電池 ADC）: ポーリング停止
+4. **`.enter()`** (`exword_power.c`, IRQ 禁止状態):
+   - CUI 構成向けフォールバックとして `PTB11` バックライトを消灯
+   - `tick_suspend()` で停止済みの `TPM5` チャネル0を借用し、`CNT + 50ms` のソフトウェアコンペアを設定（`IRQF_TIMER` なので GIC 上は有効のまま）
+   - `SMC1_PMCTRL` を `STOP`/`PSTOP1` にして `WFI` → TPM5 で起床 → `PMCTRL` 復元 → TPM5 チャネル停止
+   - `PTB6`（電源キー：一度離された状態を確認後、押下を 1 サンプル検出）または `PTB7`（閉→開を 2 サンプル連続＝100ms）を検出するまで繰り返し
+5. **復帰**: `.wake` でウェイク要因（`power key` / `lid opened`）とポーリング回数を `dmesg` に記録。DRM が LCD を `SLPOUT`/`DISPON` で復帰、cpufreq が元の周波数へ戻し、Wi-Fi はワーカーが約 0.3 秒かけて再起動＋前回 SSID へ自動再接続します。
+
+#### 実機での確認手順（未実施）
+
+```sh
+# 1. 蓋センサー
+dmesg | grep exword-kbd            # "lid=open" 表示, MU 0x8002 の失敗警告が無いこと
+evtest /dev/input/event0           # 蓋を閉じる/開くで SW_LID 1/0、閉じで LCD が消え開きで戻る、リセットしないこと
+
+# 2. サスペンド（電源ボタン／蓋開きで復帰）
+cat /sys/power/state               # "mem" が含まれること
+echo mem > /sys/power/state        # LCD 消灯 → 電源ボタン or 蓋の閉→開で復帰
+dmesg | grep -E "resumed from STOP|parked on FIRC|WINC1500"
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq   # 元の周波数に戻っていること
+cat /sys/class/net/wlan0/winc_status                         # ready=1 / 再接続
+```
+
 ---
 
 ## 5. ALSA オーディオ (`exword_audio.c`) と M4 ディープスリープの罠
@@ -197,6 +243,23 @@ Linux ブート前に `dumper.c` を `0x63700080` から実行し、ランタイ
 | `eDMA0` / `DMAMUX0` | `0x41008000` / `0x41020000` | `DMAMUX0 CH0 = 0x8000002C` (src 44 = SAI0 TX), TCD0 循環バッファ (`SLAST = -buf_bytes`, `DREQ=0`) |
 | Codec | `LPI2C3` (`0x41035000`), 7-bit addr **`0x1A`** | ページ切替 `0x1D` (Page 0/1/2), 奇数レジスタ空間, 16 段階音量テーブル (`0x1ffe3a20` / `0x1ffe3a50`) |
 | 電源・ジャック | `PTD0` (Codec EN+100ms), `PTA8` (Amp EN), `PTB13` (HP 検出) | `PTB13 == 1` でイヤホン、`0` でスピーカー（500ms 監視で自動切替） |
+| ★マイク録音 (`SAI0 RX`) | 非同期マスター, `RCR2=0x07000000\|DIV` (16k:`5` / 32k:`2` / 48k:`1`), `RCR4=0x00011F11`, `RCR5=0x1F1F0F00`, `RMR=1` | S16_LE **モノラル** 16 / 32 / 48 kHz（*実機未検証*） |
+| ★録音 DMA | `DMAMUX0 CH1 = 0x8000002B` (src 43 = SAI0 RX), `eDMA0 TCD1` | `SADDR=RDR0 (0x410370A0)`, `SOFF=0`, `NBYTES=16`, `DOFF=2`, 循環 (`DLAST_SGA = -buf_bytes`) |
+
+### マイク録音（`SNDRV_PCM_STREAM_CAPTURE`, 実機未検証）
+
+純正 M4 のオーディオ状態機械 (`0x1ffe4174`) はモード `[0x1ffecd58+8]` が `1` のとき録音パス（`0x1ffe2806(1)` → `0x1ffe49b8` → `0x1ffe4d0c`）を通ります。ここから以下を抽出しました。
+
+- **Codec 録音初期化 (mode 5, `0x1ffe2986`)**: 表 `0x1ffe386c`（16 語）→ 表 `0x1ffe3914`（55 語）→ 50ms → `0x210E` → 50ms → `0x0D06` → `0x1301`。各表はパッチ関数 `0x1ffe2c40` でサンプルレート（reg `0x01`, `0x59`, page1 `0x05`/`0x13`）、マイクゲイン（reg `0x73` ← 表 `0x1ffe3a80` = `00 3B 4E 56 5E 66 6E 76`、reg `0x5B` bit[7:5]）、フラグ（reg `0x69` bit1, reg `0xDB` bit0）を書き換えます。パラメータ構造体 `0x1ffecdac` の既定値（`0x1ffe4376`）はゲイン段 **3**・両フラグ **1**。
+- **停止**: 純正モード 2 (`0x1ffe29ea`) と同じくジャック状態に応じた OFF 表 → `0x1300`。
+- **`SAI0 RX` / `eDMA0 CH1`**: NXP SDK の `SAI_RxInit` / `SAI_TransferRxSetFormatEDMA` / `SAI_TransferReceiveEDMA` を **Unicorn で M4 コードごとエミュレート**して MMIO 書き込みを記録し、上表の値を確定（16/32/48 kHz の 3 レートで分周値を検証）。純正は 3 バッファの scatter/gather ですが、Linux では再生と同じ循環 TCD にしています。
+- **排他**: 純正同様 `SAI0` は再生か録音のどちらか一方のみ（同時オープンは `-EBUSY`）。
+- **ALSA**: `hw:0,0` のキャプチャ側、ミキサー **`Mic Capture Volume`**（0..7, 既定 3）は録音中もライブ反映。
+
+```sh
+arecord -D hw:0,0 -f S16_LE -c 1 -r 16000 -d 5 /tmp/mic.wav && aplay /tmp/mic.wav
+amixer -c 0 cset name='Mic Capture Volume' 5
+```
 
 ### 実機デバッグで踏んだ 2 つの致命的バグと切り分け
 
