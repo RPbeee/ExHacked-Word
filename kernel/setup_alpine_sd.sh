@@ -196,31 +196,61 @@ echo "[1/6] Formatting $PART as ext4..."
 mkfs.ext4 -F -L EXWORD_ROOT "$PART"
 
 MNT="$(mktemp -d /tmp/exword-alpine.XXXXXX)"
-TMPDIR="$(mktemp -d /tmp/exword-dl.XXXXXX)"
-CHROOT_MOUNTED=0
+# Not named TMPDIR: that variable is honoured by mktemp/tar/etc. in the chroot setup.
+DL_DIR="$(mktemp -d /tmp/exword-dl.XXXXXX)"
 COPIED_QEMU=""
+UNMOUNT_FAILED=0
+
+# Unmount one mount point (and anything nested below it) if it is mounted.
+# Falls back to a lazy unmount; never aborts. Records failure for the exit code.
+safe_umount() {
+    mountpoint -q "$1" 2>/dev/null || return 0
+    umount -R "$1" 2>/dev/null && return 0
+    echo "WARNING: could not unmount $1 cleanly; retrying lazily" >&2
+    umount -R -l "$1" 2>/dev/null && return 0
+    echo "WARNING: failed to unmount $1" >&2
+    UNMOUNT_FAILED=1
+    return 1
+}
+
+# Idempotent; safe to call from the trap at any stage. Bind mounts of the host
+# /dev, /proc, /sys are always detached BEFORE anything is removed, and the
+# rootfs mount point is never deleted with rm -rf (only rmdir, which fails
+# harmlessly while anything is still mounted).
 cleanup() {
-    if [ -n "$COPIED_QEMU" ] && [ -f "$COPIED_QEMU" ]; then
-        rm -f "$COPIED_QEMU" || true
+    local rc=$?
+    trap - EXIT INT TERM
+    set +e
+    if [ -n "${MNT:-}" ] && [ -d "$MNT" ]; then
+        if [ -n "$COPIED_QEMU" ] && [ -f "$COPIED_QEMU" ]; then
+            rm -f "$COPIED_QEMU"
+        fi
+        safe_umount "$MNT/sys"
+        safe_umount "$MNT/proc"
+        safe_umount "$MNT/dev"
+        sync
+        safe_umount "$MNT"
+        if ! mountpoint -q "$MNT" 2>/dev/null; then
+            rmdir "$MNT" 2>/dev/null
+        fi
     fi
-    if [ "$CHROOT_MOUNTED" = "1" ]; then
-        umount "$MNT/dev" 2>/dev/null || true
-        umount "$MNT/proc" 2>/dev/null || true
-        umount "$MNT/sys" 2>/dev/null || true
-        CHROOT_MOUNTED=0
+    if [ -n "${DL_DIR:-}" ] && [ -d "$DL_DIR" ]; then
+        rm -rf -- "$DL_DIR"
     fi
-    sync
-    umount "$MNT" 2>/dev/null || true
-    rmdir "$MNT" 2>/dev/null || true
-    rm -rf "$TMPDIR"
+    if [ "$rc" -eq 0 ] && [ "$UNMOUNT_FAILED" -ne 0 ]; then
+        exit 1
+    fi
+    exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mount "$PART" "$MNT"
 
 echo "[2/6] Fetching latest Alpine Linux armv7 minirootfs..."
 BASE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/armv7"
-YAML="$TMPDIR/latest-releases.yaml"
+YAML="$DL_DIR/latest-releases.yaml"
 if command -v curl >/dev/null 2>&1; then
     curl -fsSL "$BASE_URL/latest-releases.yaml" -o "$YAML"
 else
@@ -234,13 +264,13 @@ if [ -z "$TAR_NAME" ]; then
 fi
 echo "Downloading $BASE_URL/$TAR_NAME ..."
 if command -v curl >/dev/null 2>&1; then
-    curl -fL "$BASE_URL/$TAR_NAME" -o "$TMPDIR/$TAR_NAME"
+    curl -fL "$BASE_URL/$TAR_NAME" -o "$DL_DIR/$TAR_NAME"
 else
-    wget -O "$TMPDIR/$TAR_NAME" "$BASE_URL/$TAR_NAME"
+    wget -O "$DL_DIR/$TAR_NAME" "$BASE_URL/$TAR_NAME"
 fi
 
 echo "[3/6] Extracting Alpine minirootfs into $MNT ..."
-tar -xzf "$TMPDIR/$TAR_NAME" -C "$MNT" --numeric-owner
+tar -xzf "$DL_DIR/$TAR_NAME" -C "$MNT" --numeric-owner
 
 echo "[4/6] Configuring Alpine Linux for CASIO EX-word DY890..."
 mkdir -p "$MNT"/{boot,dev,proc,sys,tmp,run,etc/init.d,etc/udhcpc,etc/profile.d,usr/local/bin}
@@ -348,15 +378,14 @@ EOF
 
         if [ "$CAN_CHROOT" = "1" ]; then
             echo ">>> ARMv7 chroot available on host — pre-installing Alpine GUI packages now..."
-            mount --bind /dev "$MNT/dev"
+            mount --rbind /dev "$MNT/dev"
+            mount --make-rslave "$MNT/dev"
             mount -t proc proc "$MNT/proc"
             mount -t sysfs sysfs "$MNT/sys"
-            CHROOT_MOUNTED=1
             chroot "$MNT" /usr/local/bin/exword-install-gui
-            umount "$MNT/dev"
-            umount "$MNT/proc"
-            umount "$MNT/sys"
-            CHROOT_MOUNTED=0
+            safe_umount "$MNT/sys"
+            safe_umount "$MNT/proc"
+            safe_umount "$MNT/dev" || { echo "ERROR: cannot detach chroot mounts" >&2; exit 1; }
             if [ -n "$COPIED_QEMU" ] && [ -f "$COPIED_QEMU" ]; then
                 rm -f "$COPIED_QEMU"
                 COPIED_QEMU=""
