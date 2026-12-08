@@ -9,6 +9,17 @@ sync_time() {
     ntpd -n -q -p pool.ntp.org 2>/dev/null || ntpd -n -q -p time.cloudflare.com 2>/dev/null || true
     date
 }
+dhcp_start() {
+    # lease renewal needs a resident client; pidfile prevents double start
+    dhcp_stop
+    udhcpc -i wlan0 -b -t 5 -p /run/udhcpc.wlan0.pid -s /etc/udhcpc/udhcpc.script
+}
+dhcp_stop() {
+    if [ -f /run/udhcpc.wlan0.pid ]; then
+        kill "$(cat /run/udhcpc.wlan0.pid)" 2>/dev/null
+        rm -f /run/udhcpc.wlan0.pid
+    fi
+}
 case "$1" in
     status|"")
         cat "$SYS/winc_status"
@@ -43,7 +54,7 @@ case "$1" in
         while [ "$i" -lt 15 ]; do
             if grep -q "link=UP" "$SYS/winc_status"; then
                 echo "Connected! Running DHCP..."
-                udhcpc -i wlan0 -n -q -t 5 -s /etc/udhcpc/udhcpc.script && sync_time
+                dhcp_start && sync_time
                 exit $?
             fi
             sleep 1
@@ -67,10 +78,12 @@ WEOF
         ;;
     dhcp)
         ip link set wlan0 up
-        udhcpc -i wlan0 -n -q -t 5 -s /etc/udhcpc/udhcpc.script && sync_time
+        dhcp_start && sync_time
         ;;
     disconnect)
+        dhcp_stop
         echo disconnect > "$SYS/winc_connect"
+        ip -4 addr flush dev wlan0 2>/dev/null
         echo "Disconnecting..."
         ;;
     *)
