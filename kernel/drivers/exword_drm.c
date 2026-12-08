@@ -44,6 +44,7 @@
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_plane_helper.h>
@@ -258,7 +259,7 @@ static void exword_panel_update_power_locked(struct exword_drm_dev *exdev)
 void exword_drm_panel_poweroff(void);
 void exword_drm_panel_poweroff(void)
 {
-	struct exword_drm_dev *exdev = exword_drm_instance;
+	struct exword_drm_dev *exdev = READ_ONCE(exword_drm_instance);
 
 	if (!exdev)
 		return;
@@ -282,7 +283,7 @@ EXPORT_SYMBOL_GPL(exword_drm_panel_poweroff);
 void exword_drm_set_lid_blank(bool closed);
 void exword_drm_set_lid_blank(bool closed)
 {
-	struct exword_drm_dev *exdev = exword_drm_instance;
+	struct exword_drm_dev *exdev = READ_ONCE(exword_drm_instance);
 
 	if (!exdev)
 		return;
@@ -789,6 +790,10 @@ static void exword_cursor_atomic_disable(struct drm_plane *plane,
 					 struct drm_atomic_state *state)
 {
 	struct exword_drm_dev *exdev = drm_to_exword(plane->dev);
+	int idx;
+
+	if (!drm_dev_enter(&exdev->drm, &idx))
+		return;
 
 	mutex_lock(&exdev->bus_lock);
 	if (exdev->cursor_visible) {
@@ -796,6 +801,8 @@ static void exword_cursor_atomic_disable(struct drm_plane *plane,
 		exdev->cursor_visible = false;
 	}
 	mutex_unlock(&exdev->bus_lock);
+
+	drm_dev_exit(idx);
 }
 
 static const struct drm_plane_helper_funcs exword_cursor_helper_funcs = {
@@ -1001,6 +1008,15 @@ static struct attribute *exword_drm_attrs[] = {
 };
 ATTRIBUTE_GROUPS(exword_drm);
 
+static void exword_drm_free_bufs(struct drm_device *drm, void *res)
+{
+	struct exword_drm_dev *exdev = res;
+
+	vfree(exdev->shadow);
+	vfree(exdev->stage);
+	vfree(exdev->primary_buf);
+}
+
 static int exword_drm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1041,17 +1057,20 @@ static int exword_drm_probe(struct platform_device *pdev)
 		exdev->fast_cscr0 = exdev->orig_cscr0;
 	}
 
+	/* Freed when the last drm_device reference is dropped (vfree(NULL) is safe) */
+	ret = drmm_add_action_or_reset(drm, exword_drm_free_bufs, exdev);
+	if (ret)
+		return ret;
+
 	exdev->primary_buf = vzalloc(LCD_FB_SIZE);
 	exdev->stage       = vzalloc(LCD_FB_SIZE);
 	exdev->shadow      = vzalloc(LCD_FB_SIZE);
-	if (!exdev->primary_buf || !exdev->stage || !exdev->shadow) {
-		ret = -ENOMEM;
-		goto err_free_bufs;
-	}
+	if (!exdev->primary_buf || !exdev->stage || !exdev->shadow)
+		return -ENOMEM;
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
-		goto err_free_bufs;
+		return ret;
 
 	drm->mode_config.funcs = &exword_mode_config_funcs;
 	drm->mode_config.min_width       = LCD_W;
@@ -1073,7 +1092,7 @@ static int exword_drm_probe(struct platform_device *pdev)
 				       exword_modifiers,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
-		goto err_free_bufs;
+		return ret;
 	drm_plane_helper_add(&exdev->primary_plane, &exword_primary_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&exdev->primary_plane);
 
@@ -1085,7 +1104,7 @@ static int exword_drm_probe(struct platform_device *pdev)
 				       exword_modifiers,
 				       DRM_PLANE_TYPE_CURSOR, NULL);
 	if (ret)
-		goto err_free_bufs;
+		return ret;
 	drm_plane_helper_add(&exdev->cursor_plane, &exword_cursor_helper_funcs);
 
 	/* CRTC */
@@ -1094,25 +1113,25 @@ static int exword_drm_probe(struct platform_device *pdev)
 					&exdev->cursor_plane,
 					&exword_crtc_funcs, NULL);
 	if (ret)
-		goto err_free_bufs;
+		return ret;
 	drm_crtc_helper_add(&exdev->crtc, &exword_crtc_helper_funcs);
 
 	/* Encoder */
 	exdev->encoder.possible_crtcs = drm_crtc_mask(&exdev->crtc);
 	ret = drm_simple_encoder_init(drm, &exdev->encoder, DRM_MODE_ENCODER_NONE);
 	if (ret)
-		goto err_free_bufs;
+		return ret;
 
 	/* Connector */
 	ret = drm_connector_init(drm, &exdev->connector,
 				 &exword_connector_funcs,
 				 DRM_MODE_CONNECTOR_DPI);
 	if (ret)
-		goto err_free_bufs;
+		return ret;
 	drm_connector_helper_add(&exdev->connector, &exword_connector_hfuncs);
 	ret = drm_connector_attach_encoder(&exdev->connector, &exdev->encoder);
 	if (ret)
-		goto err_free_bufs;
+		return ret;
 
 	drm_mode_config_reset(drm);
 
@@ -1123,7 +1142,7 @@ static int exword_drm_probe(struct platform_device *pdev)
 	mutex_unlock(&exdev->bus_lock);
 
 	platform_set_drvdata(pdev, exdev);
-	exword_drm_instance = exdev;
+	WRITE_ONCE(exword_drm_instance, exdev);
 
 	{
 		struct backlight_properties bl_props = {
@@ -1133,8 +1152,8 @@ static int exword_drm_probe(struct platform_device *pdev)
 			.power = FB_BLANK_UNBLANK,
 		};
 
-		exdev->backlight = devm_backlight_device_register(
-			dev, "exword-backlight", dev, exdev, &exword_bl_ops, &bl_props);
+		exdev->backlight = backlight_device_register(
+			"exword-backlight", dev, exdev, &exword_bl_ops, &bl_props);
 		if (IS_ERR(exdev->backlight)) {
 			dev_warn(dev, "backlight registration failed: %ld\n",
 				 PTR_ERR(exdev->backlight));
@@ -1144,7 +1163,7 @@ static int exword_drm_probe(struct platform_device *pdev)
 
 	ret = drm_dev_register(drm, 0);
 	if (ret)
-		goto err_free_bufs;
+		goto err_unreg_bl;
 
 	drm_fbdev_dma_setup(drm, 16);
 
@@ -1152,10 +1171,11 @@ static int exword_drm_probe(struct platform_device *pdev)
 		 exdev->orig_cscr0, exdev->fast_cscr0);
 	return 0;
 
-err_free_bufs:
-	vfree(exdev->shadow);
-	vfree(exdev->stage);
-	vfree(exdev->primary_buf);
+err_unreg_bl:
+	/* exdev is freed after probe fails; drop the global and the backlight */
+	WRITE_ONCE(exword_drm_instance, NULL);
+	if (exdev->backlight)
+		backlight_device_unregister(exdev->backlight);
 	return ret;
 }
 
@@ -1163,12 +1183,27 @@ static void exword_drm_remove(struct platform_device *pdev)
 {
 	struct exword_drm_dev *exdev = platform_get_drvdata(pdev);
 
-	exword_drm_instance = NULL;
-	drm_dev_unplug(&exdev->drm);
+	WRITE_ONCE(exword_drm_instance, NULL);
+
+	/* Stop sysfs/backlight users first; the callbacks need a live exdev */
+	if (exdev->backlight)
+		backlight_device_unregister(exdev->backlight);
+
+	/*
+	 * Shut the pipeline down before unplugging: after drm_dev_unplug()
+	 * drm_dev_enter() fails and the CRTC disable (panel sleep) is skipped.
+	 */
 	drm_atomic_helper_shutdown(&exdev->drm);
-	vfree(exdev->shadow);
-	vfree(exdev->stage);
-	vfree(exdev->primary_buf);
+	drm_dev_unplug(&exdev->drm);
+	/* Buffers are released by the drmm action on the final drm_dev_put() */
+}
+
+static void exword_drm_shutdown(struct platform_device *pdev)
+{
+	struct exword_drm_dev *exdev = platform_get_drvdata(pdev);
+
+	if (exdev)
+		drm_atomic_helper_shutdown(&exdev->drm);
 }
 
 static int exword_drm_suspend(struct device *dev)
@@ -1209,6 +1244,7 @@ MODULE_DEVICE_TABLE(of, exword_drm_of_match);
 static struct platform_driver exword_drm_driver_plt = {
 	.probe  = exword_drm_probe,
 	.remove = exword_drm_remove,
+	.shutdown = exword_drm_shutdown,
 	.driver = {
 		.name           = "exword-drm",
 		.of_match_table = exword_drm_of_match,
