@@ -161,6 +161,17 @@ enum exword_wake_reason {
 #define POLL_INTERVAL_MS     2000u
 #define CACHE_MAX_AGE_MS     500u
 
+/*
+ * Low-battery protection. Same value as the Casio cutoff / CAPACITY_LEVEL_CRITICAL
+ * (adc10 598, ~1.93V = 0.96V/cell). NOTE: not verified on hardware under load;
+ * the value may need tuning. Requires LOWBATT_SHUTDOWN_SAMPLES consecutive
+ * polls (x POLL_INTERVAL_MS) below the threshold while on battery, so a single
+ * noisy/load-sagged sample cannot trigger shutdown. USB power resets the count.
+ */
+#define BATT_CRITICAL_ADC10        598u
+#define LOWBATT_SHUTDOWN_SAMPLES   5u
+#define LOWBATT_FORCE_DELAY_MS     20000
+
 enum exword_batt_chem {
 	CHEM_ALKALINE = 0,
 	CHEM_NIMH     = 1,
@@ -225,6 +236,9 @@ struct exword_power {
 	u16 raw_adc10;
 	int voltage_uv;
 	int capacity;
+
+	unsigned int lowbatt_count;
+	bool lowbatt_shutdown;
 
 	enum exword_wake_reason wake_reason;
 	unsigned int suspend_polls;
@@ -391,6 +405,7 @@ static void exword_power_poll_work(struct work_struct *work)
 	bool prev_usb, prev_present;
 	int prev_cap;
 	bool changed_usb = false, changed_batt = false;
+	bool do_shutdown = false;
 
 	mutex_lock(&ep->lock);
 	prev_usb = ep->usb_online;
@@ -408,8 +423,26 @@ static void exword_power_poll_work(struct work_struct *work)
 			   abs(ep->capacity - prev_cap) >= 2) {
 			changed_batt = true;
 		}
+
+		if (ep->batt_present && !ep->usb_online &&
+		    ep->raw_adc10 < BATT_CRITICAL_ADC10) {
+			if (++ep->lowbatt_count >= LOWBATT_SHUTDOWN_SAMPLES &&
+			    !ep->lowbatt_shutdown) {
+				ep->lowbatt_shutdown = true;
+				do_shutdown = true;
+			}
+		} else {
+			ep->lowbatt_count = 0;
+		}
 	}
 	mutex_unlock(&ep->lock);
+
+	if (do_shutdown) {
+		dev_emerg(ep->dev, "battery critically low (%dmV): shutting down\n",
+			  ep->voltage_uv / 1000);
+		/* Orderly poweroff via userspace; forced after the delay. */
+		hw_protection_shutdown("low battery", LOWBATT_FORCE_DELAY_MS);
+	}
 
 	if (changed_usb && ep->psy_usb)
 		power_supply_changed(ep->psy_usb);
