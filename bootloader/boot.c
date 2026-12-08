@@ -409,6 +409,7 @@ typedef struct {
     uint32_t root_secs;  /* FAT16 only */
     uint32_t root_clus;  /* FAT32 only */
     uint32_t data_lba;
+    uint32_t fat_ents;   /* number of FAT entries (upper bound for cluster numbers) */
 } fat_fs_t;
 
 static fat_fs_t fs;
@@ -446,6 +447,7 @@ static void fat_mount(void) {
     fs.data_lba  = fs.root_lba + fs.root_secs;
     fs.is_fat32  = (fsz16 == 0);
     fs.root_clus = fs.is_fat32 ? rd32(sec_buf + 44) : 0;
+    fs.fat_ents  = (fsz * 512u) / (fs.is_fat32 ? 4u : 2u);
     fat_cached_lba = 0xFFFFFFFFu;
 }
 
@@ -525,10 +527,12 @@ static uint32_t fat_load_file(const char *name11, uint8_t *dst, uint32_t max_sz)
     while (rem > 0 && c >= 2u) {
         uint32_t run_start = c;
         uint32_t run_clus = 1;
+        if (c >= fs.fat_ents) fail("BAD_CLUS", c);
         uint32_t next = fat_next_clus(c);
         while (next == c + 1u && (run_clus * fs.spc) < rem && run_clus < 128u) {
             c = next;
             run_clus++;
+            if (c >= fs.fat_ents) fail("BAD_CLUS", c);
             next = fat_next_clus(c);
         }
         uint32_t secs = run_clus * fs.spc;
@@ -539,6 +543,8 @@ static uint32_t fat_load_file(const char *name11, uint8_t *dst, uint32_t max_sz)
         rem -= secs;
         c = next;
     }
+    /* Chain ended (EOC/free -> next==0) before file_sz bytes were read */
+    if (rem != 0) fail("TRUNC_FAT", rem);
     return file_sz;
 }
 
