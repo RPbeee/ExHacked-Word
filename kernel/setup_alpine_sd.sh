@@ -81,6 +81,63 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# --- Target device safety checks (#95) ---
+# Resolve symlinks (/dev/disk/by-*, etc.) so every check below sees the real node.
+PART="$(readlink -f "$PART")"
+if [ ! -b "$PART" ]; then
+    echo "ERROR: $PART is not a block device." >&2
+    exit 1
+fi
+for tool in lsblk findmnt; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "ERROR: '$tool' is required for target validation (Linux only)." >&2
+        exit 1
+    fi
+done
+
+# whole-disk nodes underlying a device (follows partition/dm/md parents)
+disks_of() {
+    lsblk -nsro NAME,TYPE "$1" 2>/dev/null | awk '$2=="disk"{print $1}' | sort -u
+}
+
+if [ "$(lsblk -dno TYPE "$PART" 2>/dev/null)" != "part" ]; then
+    echo "ERROR: $PART is not a partition (expected the ext4 partition, e.g. /dev/sdb2)." >&2
+    echo "       Refusing to format a whole disk or other device type." >&2
+    exit 1
+fi
+
+TARGET_DISKS="$(disks_of "$PART")"
+if [ -z "$TARGET_DISKS" ]; then
+    echo "ERROR: cannot determine the parent disk of $PART." >&2
+    exit 1
+fi
+
+# Refuse if the parent disk backs the host's /, /boot*, /home, /usr, /var, /efi, or swap
+for mp in / /boot /boot/efi /efi /home /usr /var; do
+    src="$(findmnt -nro SOURCE --target "$mp" 2>/dev/null | head -n1 || true)"
+    [ -n "$src" ] || continue
+    for d in $(disks_of "$src"); do
+        if printf '%s\n' "$TARGET_DISKS" | grep -qx "$d"; then
+            echo "ERROR: $PART is on disk '$d', which hosts $mp of this system. Refusing." >&2
+            exit 1
+        fi
+    done
+done
+
+# Parent disk must look like removable media (RM=1, USB transport, or MMC/SD)
+PARENT_OK=0
+for d in $TARGET_DISKS; do
+    rm_flag="$(lsblk -dno RM "/dev/$d" 2>/dev/null | tr -d ' ')"
+    tran="$(lsblk -dno TRAN "/dev/$d" 2>/dev/null | tr -d ' ')"
+    case "$d" in mmcblk*) PARENT_OK=1 ;; esac
+    [ "$rm_flag" = "1" ] && PARENT_OK=1
+    [ "$tran" = "usb" ] && PARENT_OK=1
+done
+if [ "$PARENT_OK" != "1" ]; then
+    echo "ERROR: parent disk of $PART ($(echo $TARGET_DISKS)) is not removable/USB/MMC. Refusing." >&2
+    exit 1
+fi
+
 if [ -z "$GUI_MODE" ]; then
     echo "Select installation profile:"
     echo "  [1] CUI only (lightweight console + Wi-Fi + ALSA, max free RAM)"
@@ -122,7 +179,18 @@ case "$ans" in
     *) echo "Aborted."; exit 1 ;;
 esac
 
-umount "$PART" 2>/dev/null || true
+# Unmount every mount of the target partition; abort if any remains (never format a mounted fs).
+while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    if ! umount "$mp"; then
+        echo "ERROR: failed to unmount $mp ($PART). Aborting before any write." >&2
+        exit 1
+    fi
+done < <(findmnt -nro TARGET -S "$PART" 2>/dev/null | sort -r)
+if findmnt -nr -S "$PART" >/dev/null 2>&1; then
+    echo "ERROR: $PART is still mounted. Aborting before any write." >&2
+    exit 1
+fi
 
 echo "[1/6] Formatting $PART as ext4..."
 mkfs.ext4 -F -L EXWORD_ROOT "$PART"
